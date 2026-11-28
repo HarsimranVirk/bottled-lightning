@@ -274,6 +274,8 @@ export function DevStates(): JSX.Element {
           replaying={false}
           onRetryExtraction={() => {}}
           retrying={false}
+          replacement={null}
+          onClearReplacement={() => {}}
           onHistory={() => {}}
           onRefresh={() => {}}
           refreshing={false}
@@ -298,6 +300,8 @@ export function DevStates(): JSX.Element {
           replaying={false}
           onRetryExtraction={() => {}}
           retrying={false}
+          replacement={null}
+          onClearReplacement={() => {}}
           onHistory={() => {}}
           onRefresh={() => {}}
           refreshing={false}
@@ -322,6 +326,8 @@ export function DevStates(): JSX.Element {
           replaying={false}
           onRetryExtraction={() => {}}
           retrying={false}
+          replacement={null}
+          onClearReplacement={() => {}}
           onHistory={() => {}}
           onRefresh={() => {}}
           refreshing={false}

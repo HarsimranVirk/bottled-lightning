@@ -182,7 +182,10 @@ TypeScript: the `202` body stays `{ status: string; workflow: string }` in
 - `decision` filters by review decision: `accept`, `reject`, or `undecided` (no decision,
   or the latest decision was undone). Omitted means any.
 - `q` matches the key or the reason.
-- `sort` is `last_seen` (default) or `decision`; `order` is `asc`/`desc`.
+- `sort` is `last_seen` (default) or `decision`; `order` is `asc`/`desc`. The review
+  deck requests `last_seen` ascending (FIFO: oldest seen first). Retrying an extraction
+  refreshes that item's `last_seen`, placing it at the end of the deck while it runs and
+  after it returns.
 - `recordUrl` is an absolute Salesforce URL. Rows stored before the sync fix may still
   hold a root-relative path; the UI resolves it against the workflow's `listUrl`.
 

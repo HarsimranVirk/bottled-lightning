@@ -97,6 +97,46 @@ Run the webapp (reachable on the local network):
     mypy --strict app tests                  # Python typecheck
     npm --prefix frontend run typecheck      # TypeScript typecheck (strict)
 
+### Live Salesforce specs (Python debugging)
+
+`tests/live/` holds read-only specs that drive the real Lightning UI through the same
+`BrowserRuntime` the app uses. They are plain `unittest` — pytest is not needed — and are
+skipped automatically when no session is saved.
+
+Live modules are named `live_*.py`, **not** `test*.py`, so the normal suite
+(`python -m unittest discover -s tests`) and the VS Code Testing sidebar never discover
+them. Run them explicitly:
+
+    python -m unittest tests.live.live_deviations_z02_list -v
+    python -m unittest discover -s tests/live -p "live_*.py" -v
+
+The launch configs in `.vscode/launch.json` run **the file you are editing** (each live
+module ends with `unittest.main()`):
+
+- **Live: Inspector (current file)** — sets `PWDEBUG=1`: the browser runs headed, the
+  Inspector pauses before each action, highlights the element being acted on, shows the
+  actionability log, and lets you step, resume, pick a locator and live-edit locators.
+- **Live: pick locators (current file)** — opens the rendered list view and stops there
+  with the Inspector overlay, so Pick Locator and the locator field can be used without
+  stepping through every action (`SF_LOCATORS=1`; `page.pause()` opens the Inspector by
+  itself).
+- **Live: DevTools console (current file)** — sets `PWDEBUG=console`: browser DevTools get
+  a `playwright` object (`playwright.$()`, `playwright.inspect()`,
+  `playwright.selector($0)`).
+- **Live: all live specs (trace only)** — runs every spec under `tests/live/`; each run
+  records a trace to `data/traces/`, which `playwright show-trace <file>` replays with DOM
+  snapshots, network, console and the exact locator of each action.
+
+The Testing sidebar's play button does **not** set `PWDEBUG`, so tests run without the
+Inspector there; use the launch configs above when you want to watch and highlight.
+
+At a breakpoint, `await page.locator("text=Printable View").highlight()` in the Debug
+Console highlights any locator in the browser.
+
+The Playwright *VS Code extension* itself only runs Node/TypeScript specs (its
+hover-to-highlight is registered for JS/TS only). The Inspector and trace viewer above are
+its Python equivalents.
+
 ## Dev tools
 
 A read-only SQLite explorer is available by default at `/dev/db`, hidden from the main
