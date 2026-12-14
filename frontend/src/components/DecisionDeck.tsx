@@ -4,10 +4,6 @@
  * update when the card has changed values; Skip remains local. Cards leave with the
  * legacy slide animation after the server confirms.
  *
- * Two deliberate keyboard shortcuts mirror the buttons: Shift+← skips and Shift+→ accepts
- * (FR-10.9). They are ignored while a text field has focus, while a dialog is open, with
- * another modifier held, and on key auto-repeat, so typing or a stray key can never
- * accept a deviation.
  */
 
 import type { JSX } from 'react'
@@ -15,6 +11,10 @@ import {
   Button,
   Card,
   CardContent,
+  Dialog,
+  DialogCloseButton,
+  DialogContent,
+  DialogHeader,
   FlexLayout,
   GridLayout,
   Spinner,
@@ -23,10 +23,11 @@ import {
   Text,
 } from '@salt-ds/core'
 import { DoubleChevronLeftIcon, RefreshIcon, SuccessIcon } from '@salt-ds/icons'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import type { DecisionKind, ItemDetail, ItemRow, WorkflowFieldView } from '../api'
 import { changesFor, draftFor } from '../format'
+import { deckRowIdentity } from '../deck'
 import { DecisionCard } from './DecisionCard'
 import { DeckPicker } from './DeckPicker'
 
@@ -63,6 +64,10 @@ interface Props {
   onRetryExtraction: (key: string) => void
   /** A retry request is in flight. */
   retrying: boolean
+  /** An automatic replacement awaiting confirmation on Accept. */
+  replacement: { from: string; to: string } | null
+  /** Clear the replacement warning after review or a deliberate decision. */
+  onClearReplacement: () => void
   onHistory: () => void
   onRefresh: () => void
   refreshing: boolean
@@ -88,80 +93,92 @@ export function DecisionDeck({
   refreshing,
   onRetryExtraction,
   retrying,
+  replacement,
+  onClearReplacement,
 }: Props): JSX.Element {
   const [pending, setPending] = useState<DecisionKind | null>(null)
-  const [leaving, setLeaving] = useState<{ row: ItemRow; decision: DecisionKind } | null>(null)
-  const [draft, setDraft] = useState<{ key: string; values: Record<string, string> } | null>(null)
-
-  // Sticky focus: the card on screen only changes when the operator decides it or pins
-  // another one. Without this, any membership change (a failed submission coming back, a
-  // new deviation, the startup audit) would rebind the position-based `rows[0]` and swap
-  // the card under the operator's hands.
-  const [focus, setFocus] = useState<string | null>(null)
-  const pinnedKey = selection[0] ?? null
-  const remembered = focus !== null && rows.some((row) => row.key === focus) ? focus : null
-  const topKey = leaving?.row.key ?? pinnedKey ?? remembered ?? rows[0]?.key ?? null
-  const top = leaving?.row ?? rows.find((row) => row.key === topKey) ?? rows[0]
-  // Adopt the card that ended up on top, so the next render remembers it. Adjusting state
-  // during render (rather than in an effect) is the documented React pattern for deriving
-  // state from props; the guard makes it settle after one extra render.
-  if (topKey !== focus) {
-    setFocus(topKey)
-  }
-  const initial = top === undefined
+  const [leaving, setLeaving] = useState<{
+    row: ItemRow
+    decision: DecisionKind
+    detail: ItemDetail | null
+    values: Record<string, string>
+  } | null>(null)
+  const [draft, setDraft] = useState<{
+    identity: string
+    values: Record<string, string>
+  } | null>(null)
+  const [confirmationOpen, setConfirmationOpen] = useState(false)
+  const active = rows[0]
+  const activeIdentity = active === undefined ? null : deckRowIdentity(active)
+  const initial = active === undefined
     ? {}
-    : Object.fromEntries(fields.map((field) => [field.key, draftFor(field, top)]))
-  const values = top !== undefined && draft?.key === top.key ? draft.values : initial
-  // The card that will be shown once the current one is decided. With sticky focus the
-  // current card is not necessarily rows[0], so this is the first row that is not it.
-  const upcoming = rows.find((row) => row.key !== top?.key)
-  const busy = pending !== null || leaving !== null
-  const canAct = top !== undefined && !busy
+    : Object.fromEntries(fields.map((field) => [field.key, draftFor(field, active)]))
+  const activeValues =
+    activeIdentity !== null && draft?.identity === activeIdentity ? draft.values : initial
+  const top = leaving?.row ?? active
+  const values = leaving?.values ?? activeValues
+  const matchingDetail =
+    active !== undefined &&
+    detail !== null &&
+    detail.key === active.key &&
+    detail.epoch === active.epoch
+      ? detail
+      : null
+  const cardDetail = leaving?.detail ?? matchingDetail
+  const upcoming = leaving === null ? rows[1] : active
+  const busy = pending !== null || leaving !== null || confirmationOpen
+  const canAct = active !== undefined && !busy && !retrying
 
-  async function decide(decision: DecisionKind): Promise<void> {
-    if (top === undefined || !canAct) return
+  useEffect(() => {
+    setDraft((current) =>
+      current !== null && current.identity !== activeIdentity ? null : current,
+    )
+  }, [activeIdentity])
+
+  async function performDecision(
+    decision: DecisionKind,
+    row: ItemRow,
+    rowValues: Record<string, string>,
+    rowDetail: ItemDetail | null,
+  ): Promise<void> {
     setPending(decision)
-    const changes = decision === 'accept' ? changesFor(fields, values) : {}
-    const ok = await onDecide(top, decision, changes)
+    const changes = decision === 'accept' ? changesFor(fields, rowValues) : {}
+    const ok = await onDecide(row, decision, changes)
     setPending(null)
     if (!ok) return
-    setLeaving({ row: top, decision })
+    const focused = document.activeElement
+    if (
+      focused instanceof HTMLElement &&
+      focused.matches('input, textarea, select')
+    ) {
+      focused.blur()
+    }
+    setLeaving({ row, decision, detail: rowDetail, values: rowValues })
     window.setTimeout(() => setLeaving(null), 420)
   }
 
-  /**
-   * Bind the deck's keyboard shortcuts for as long as this deck is mounted. The card
-   * itself is not focusable, so the listener sits on the window; it calls the same
-   * `decide` path as the buttons (server confirmation, then the exit animation).
-   * Ignored while a text field or open dialog owns the keystroke, when a second modifier
-   * is held, on auto-repeat, and whenever the deck cannot act (in flight or complete),
-   * so a held or stray key cannot accept a deviation. The handler reads the latest state
-   * through a ref, so the listener is bound once instead of on every render.
-   */
-  const latest = useRef({ canAct, decide })
-  useEffect(() => {
-    latest.current = { canAct, decide }
-  })
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent): void {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-      if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
-      if (event.repeat || !latest.current.canAct) return
-      const target = event.target
-      if (
-        target instanceof HTMLElement &&
-        target.closest(
-          'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="tablist"]',
-        ) !== null
-      ) {
-        return
-      }
-      event.preventDefault()
-      void latest.current.decide(event.key === 'ArrowRight' ? 'accept' : 'reject')
+  async function decide(decision: DecisionKind): Promise<void> {
+    if (active === undefined || !canAct) return
+    if (decision === 'accept' && replacement !== null) {
+      setConfirmationOpen(true)
+      return
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+    await performDecision(decision, active, activeValues, matchingDetail)
+  }
+
+  function reviewAgain(): void {
+    setConfirmationOpen(false)
+    setDraft(null)
+    onClearReplacement()
+  }
+
+  function proceedWithAccept(): void {
+    if (active === undefined) return
+    setConfirmationOpen(false)
+    onClearReplacement()
+    void performDecision('accept', active, activeValues, matchingDetail)
+  }
+
 
   const leavingClass =
     leaving === null ? null : leaving.decision === 'accept' ? 'deck-out-right' : 'deck-out-left'
@@ -236,19 +253,29 @@ export function DecisionDeck({
         </Card>
       ) : (
         <>
-          <div className={`deck-card-wrap deck-card ${leavingClass ?? ''}`}>
+          <div
+            className={`deck-card-wrap deck-card ${leavingClass ?? ''}${
+              replacement?.to === active?.key ? ' deck-card-highlight' : ''
+            }`}
+          >
             <DecisionCard
+              key={deckRowIdentity(top)}
               row={top}
               fields={fields}
               terminalLabels={terminalLabels}
-              detail={detail}
+              detail={cardDetail}
               values={values}
               listUrl={listUrl}
               onField={(key, value) => {
-                setDraft({ key: top.key, values: { ...values, [key]: value } })
+                if (active === undefined) return
+                setDraft({
+                  identity: deckRowIdentity(active),
+                  values: { ...activeValues, [key]: value },
+                })
               }}
               onRetryExtraction={() => onRetryExtraction(top.key)}
               retrying={retrying}
+              disabled={!canAct}
             />
           </div>
 
@@ -257,20 +284,18 @@ export function DecisionDeck({
               appearance="solid"
               disabled={!canAct}
               onClick={() => void decide('reject')}
-              aria-keyshortcuts="Shift+ArrowLeft"
               style={{ width: '100%', minHeight: 40 }}
             >
-              <DoubleChevronLeftIcon aria-hidden /> Skip (Shift+←)
+              <DoubleChevronLeftIcon aria-hidden /> Skip
             </Button>
             <Button
               sentiment="accented"
               appearance="solid"
               disabled={!canAct}
               onClick={() => void decide('accept')}
-              aria-keyshortcuts="Shift+ArrowRight"
               style={{ width: '100%', minHeight: 40 }}
             >
-              <SuccessIcon aria-hidden /> Accept &amp; update (Shift+→)
+              <SuccessIcon aria-hidden /> Accept &amp; update
             </Button>
           </GridLayout>
 
@@ -281,6 +306,35 @@ export function DecisionDeck({
           ) : null}
         </>
       )}
+
+      <Dialog
+        open={confirmationOpen}
+        onOpenChange={(open) => {
+          if (!open) reviewAgain()
+        }}
+        size="small"
+      >
+        <DialogHeader
+          header="Deviation card changed"
+          actions={<DialogCloseButton onClick={reviewAgain} />}
+        />
+        <DialogContent>
+          <StackLayout gap={2}>
+            <Text>
+              The active deviation changed from {replacement?.from ?? '—'} to{' '}
+              {replacement?.to ?? '—'}. Review the current card before accepting.
+            </Text>
+            <FlexLayout gap={1} justify="end">
+              <Button appearance="bordered" onClick={reviewAgain}>
+                Review Again
+              </Button>
+              <Button appearance="solid" onClick={proceedWithAccept}>
+                Proceed
+              </Button>
+            </FlexLayout>
+          </StackLayout>
+        </DialogContent>
+      </Dialog>
     </StackLayout>
   )
 }

@@ -1,13 +1,12 @@
 /** Review deck behaviour: legacy card fields, tallies, buttons, replay and links. */
 
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { JSX } from 'react'
 import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ItemDetail, ItemRow, JobView, WorkflowFieldView } from '../api'
-import { orderDeckRows } from '../deck'
 import { DecisionDeck } from './DecisionDeck'
 
 const FIELDS: WorkflowFieldView[] = [
@@ -67,6 +66,8 @@ function deckProps(overrides: Partial<Parameters<typeof DecisionDeck>[0]> = {}) 
     replaying: false,
     onRetryExtraction: vi.fn(),
     retrying: false,
+    replacement: null,
+    onClearReplacement: vi.fn(),
     onHistory: vi.fn(),
     onRefresh: vi.fn(),
     refreshing: false,
@@ -97,14 +98,21 @@ function detail(overrides: Partial<ItemDetail> = {}): ItemDetail {
   }
 }
 
-/** Mimics the page's pin ownership so the deck's order can be asserted end to end. */
+/** Mimics the page: checking a card makes it the one under review. */
 function PinningHarness(): JSX.Element {
   const rows = [row('Deviation-1-1'), row('Deviation-2-2'), row('Deviation-3-3')]
   const [selection, setSelection] = useState<string[]>([])
+  const ordered =
+    selection.length === 0
+      ? rows
+      : [
+          ...rows.filter((item) => item.key === selection[0]),
+          ...rows.filter((item) => item.key !== selection[0]),
+        ]
   return (
     <DecisionDeck
       {...deckProps({
-        rows: orderDeckRows(rows, selection),
+        rows: ordered,
         pickerRows: rows,
         selection,
         onSelection: setSelection,
@@ -204,7 +212,7 @@ describe('DecisionDeck', () => {
     expect(screen.getByText("Couldn't open the collateral list")).toBeInTheDocument()
   })
 
-  it('keeps the current card when another arrives at the front', () => {
+  it('renders the active card supplied by the page queue', () => {
     const { rerender } = render(<DecisionDeck {...deckProps()} />)
     expect(screen.getByText('Deviation-1-1')).toBeInTheDocument()
 
@@ -216,9 +224,119 @@ describe('DecisionDeck', () => {
       />,
     )
 
-    expect(screen.getByText('Deviation-1-1')).toBeInTheDocument()
-    expect(screen.queryByText('Deviation-0-0')).not.toBeInTheDocument()
-    expect(screen.getByText('next up: Deviation-0-0')).toBeInTheDocument()
+    expect(screen.getByText('Deviation-0-0')).toBeInTheDocument()
+    expect(screen.getByText('next up: Deviation-1-1')).toBeInTheDocument()
+  })
+
+  it('does not carry a previous deviation’s draft or detail into the next card', async () => {
+    const user = userEvent.setup()
+    const previous = row('Deviation-1-1')
+    const active = row('Deviation-2-2', {
+      fields: {
+        loan_amount: {
+          extracted: '25,00,000',
+          lastSynced: '25,00,000',
+          proposed: null,
+          applied: null,
+          status: 'extracted',
+        },
+        tenure: {
+          extracted: '180',
+          lastSynced: '180',
+          proposed: null,
+          applied: null,
+          status: 'extracted',
+        },
+      },
+    })
+    const props = deckProps({
+      rows: [previous, active],
+      detail: detail({
+        attributes: { description: 'Previous deviation description' },
+      }),
+    })
+    const { rerender } = render(
+      <DecisionDeck
+        {...props}
+      />,
+    )
+    await user.clear(screen.getByLabelText('Loan Amount'))
+    await user.type(screen.getByLabelText('Loan Amount'), '1500000')
+
+    rerender(
+      <DecisionDeck
+        {...deckProps({
+          rows: [active],
+          detail: detail({
+            attributes: { description: 'Previous deviation description' },
+          }),
+        })}
+      />,
+    )
+    expect(screen.getByDisplayValue('25,00,000')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('180')).toBeInTheDocument()
+    expect(screen.getByText('loading description…')).toBeInTheDocument()
+    expect(screen.queryByText('Previous deviation description')).not.toBeInTheDocument()
+  })
+
+  it('does not confirm an explicit skip after replacement', async () => {
+    const user = userEvent.setup()
+    const onDecide = vi.fn(async () => true)
+    render(
+      <DecisionDeck
+        {...deckProps({
+          rows: [row('Deviation-2-2')],
+          replacement: { from: 'Deviation-1-1', to: 'Deviation-2-2' },
+          onDecide,
+        })}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: /Skip/ }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(onDecide).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'Deviation-2-2' }),
+      'reject',
+      {},
+    )
+  })
+
+  it('requires confirmation after a replacement and can review or proceed', async () => {
+    const user = userEvent.setup()
+    const onDecide = vi.fn(async () => true)
+    render(
+      <DecisionDeck
+        {...deckProps({
+          rows: [row('Deviation-2-2')],
+          replacement: { from: 'Deviation-1-1', to: 'Deviation-2-2' },
+          onDecide,
+        })}
+      />,
+    )
+
+    expect(screen.getByText('Deviation-2-2').closest('.deck-card-wrap')).toHaveClass(
+      'deck-card-highlight',
+    )
+    const amount = screen.getByLabelText('Loan Amount')
+    await user.clear(amount)
+    await user.type(amount, '1500000')
+    await user.click(screen.getByRole('button', { name: /Accept/ }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(onDecide).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Review Again' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getByDisplayValue('13,00,000')).toBeInTheDocument()
+
+    await user.clear(screen.getByLabelText('Loan Amount'))
+    await user.type(screen.getByLabelText('Loan Amount'), '1600000')
+    await user.click(screen.getByRole('button', { name: /Accept/ }))
+    await user.click(screen.getByRole('button', { name: 'Proceed' }))
+    expect(onDecide).toHaveBeenCalledWith(
+      expect.objectContaining({ key: 'Deviation-2-2' }),
+      'accept',
+      expect.objectContaining({ loan_amount: '16,00,000' }),
+    )
   })
 
   it('labels the deck refresh by context', () => {
@@ -274,71 +392,23 @@ describe('DecisionDeck', () => {
     )
   })
 
-  it('shows the shortcuts on the buttons and advertises them to assistive tech', () => {
+  it('does not advertise or display keyboard shortcuts', () => {
     render(<DecisionDeck {...deckProps()} />)
     const skip = screen.getByRole('button', { name: /Skip/ })
     const accept = screen.getByRole('button', { name: /Accept/ })
-    expect(skip).toHaveTextContent('Shift+←')
-    expect(accept).toHaveTextContent('Shift+→')
-    expect(skip).toHaveAttribute('aria-keyshortcuts', 'Shift+ArrowLeft')
-    expect(accept).toHaveAttribute('aria-keyshortcuts', 'Shift+ArrowRight')
+    expect(skip).not.toHaveAttribute('aria-keyshortcuts')
+    expect(accept).not.toHaveAttribute('aria-keyshortcuts')
+    expect(skip).not.toHaveTextContent('Shift+')
+    expect(accept).not.toHaveTextContent('Shift+')
   })
 
-  it('accepts with Shift+ArrowRight', async () => {
+  it('does not decide when an arrow shortcut is pressed', async () => {
     const user = userEvent.setup()
     const onDecide = vi.fn(async () => true)
     render(<DecisionDeck {...deckProps({ onDecide })} />)
 
     await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
-    expect(onDecide).toHaveBeenCalledWith(
-      expect.objectContaining({ key: 'Deviation-1-1' }),
-      'accept',
-      expect.objectContaining({ loan_amount: '13,00,000' }),
-    )
-  })
-
-  it('skips with Shift+ArrowLeft', async () => {
-    const user = userEvent.setup()
-    const onDecide = vi.fn(async () => true)
-    render(<DecisionDeck {...deckProps({ onDecide })} />)
-
     await user.keyboard('{Shift>}{ArrowLeft}{/Shift}')
-    expect(onDecide).toHaveBeenCalledWith(
-      expect.objectContaining({ key: 'Deviation-1-1' }),
-      'reject',
-      {},
-    )
-  })
-
-  it('ignores plain arrow keys so a stray key cannot decide', async () => {
-    const user = userEvent.setup()
-    const onDecide = vi.fn(async () => true)
-    render(<DecisionDeck {...deckProps({ onDecide })} />)
-
-    await user.keyboard('{ArrowLeft}{ArrowRight}')
-    expect(onDecide).not.toHaveBeenCalled()
-  })
-
-  it('ignores the shortcuts while a card field has focus', async () => {
-    const user = userEvent.setup()
-    const onDecide = vi.fn(async () => true)
-    render(<DecisionDeck {...deckProps({ onDecide })} />)
-
-    await user.click(screen.getByLabelText('Loan Amount'))
-    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
-    expect(onDecide).not.toHaveBeenCalled()
-  })
-
-  it('ignores the shortcuts once the deck is complete', async () => {
-    const user = userEvent.setup()
-    const onDecide = vi.fn(async () => true)
-    render(
-      <DecisionDeck
-        {...deckProps({ rows: [], tally: { accept: 4, skip: 2, pending: 0 }, onDecide })}
-      />,
-    )
-
-    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
     expect(onDecide).not.toHaveBeenCalled()
   })
 

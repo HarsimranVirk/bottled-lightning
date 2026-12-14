@@ -74,6 +74,8 @@ interface Props {
   onRetryExtraction: () => void
   /** A retry request is in flight (the job may not be visible yet). */
   retrying: boolean
+  /** Prevent edits while a deck action is in flight. */
+  disabled: boolean
 }
 
 export function DecisionCard({
@@ -86,6 +88,7 @@ export function DecisionCard({
   onField,
   onRetryExtraction,
   retrying,
+  disabled,
 }: Props): JSX.Element {
   const ordered = orderedFields(fields)
   const description = detail?.attributes.description ?? null
@@ -158,7 +161,7 @@ export function DecisionCard({
             <FlexLayout gap={2} align="center">
               <Button
                 appearance="bordered"
-                disabled={retryRunning}
+                disabled={retryRunning || disabled}
                 onClick={onRetryExtraction}
               >
                 Retry extraction
@@ -282,6 +285,7 @@ export function DecisionCard({
                   <FormField key={field.key} labelPlacement="left">
                     <FormFieldLabel>{field.label}</FormFieldLabel>
                     <Input
+                      disabled={disabled}
                       value={draftDisplay(field, values[field.key] ?? '')}
                       inputProps={{
                         inputMode:

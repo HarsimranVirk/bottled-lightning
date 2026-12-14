@@ -3,8 +3,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { DecisionView, ItemRow } from './api'
-import { isDeckRow, isReturnedRow, orderDeckRows } from './deck'
-
+import { deckRowIdentity, isDeckRow, isReturnedRow } from './deck'
 function row(overrides: Partial<ItemRow> = {}): ItemRow {
   return {
     epoch: 1,
@@ -49,6 +48,25 @@ describe('isDeckRow', () => {
     }
   })
 
+  it('hides a retry extraction as soon as its job is active', () => {
+    expect(
+      isDeckRow(
+        row({
+          status: 'needs_review',
+          activeJob: {
+            id: 8,
+            workflow: 'deviations_z02',
+            item: 'Deviation-03112026-486382',
+            kind: 'extract',
+            status: 'queued',
+            attempts: 0,
+            createdAt: '2026-11-05T09:00:00Z',
+          },
+        }),
+      ),
+    ).toBe(false)
+  })
+
   it('recognises only an accepted item in needs_review as returned', () => {
     expect(
       isReturnedRow(row({ status: 'needs_review', decision: decision('accept') })),
@@ -58,81 +76,9 @@ describe('isDeckRow', () => {
   })
 })
 
-describe('orderDeckRows', () => {
-  const first = row({ key: 'Deviation-1-1' })
-  const second = row({ key: 'Deviation-2-2' })
-  const third = row({ key: 'Deviation-3-3' })
-
-  it('keeps the incoming order when nothing is pinned', () => {
-    expect(orderDeckRows([first, second, third], []).map((item) => item.key)).toEqual([
-      'Deviation-1-1',
-      'Deviation-2-2',
-      'Deviation-3-3',
-    ])
-  })
-
-  it('moves one pinned row to the front', () => {
-    expect(orderDeckRows([first, second, third], ['Deviation-2-2']).map((item) => item.key)).toEqual([
-      'Deviation-2-2',
-      'Deviation-1-1',
-      'Deviation-3-3',
-    ])
-  })
-
-  it('keeps several pins in check order', () => {
-    expect(
-      orderDeckRows([first, second, third], ['Deviation-3-3', 'Deviation-1-1']).map(
-        (item) => item.key,
-      ),
-    ).toEqual(['Deviation-3-3', 'Deviation-1-1', 'Deviation-2-2'])
-  })
-
-  it('ignores keys that are not in the current deck', () => {
-    expect(orderDeckRows([first, second], ['Deviation-9-9']).map((item) => item.key)).toEqual([
-      'Deviation-1-1',
-      'Deviation-2-2',
-    ])
-  })
-
-  it('queues a returned card behind every undecided card', () => {
-    const returned = row({
-      key: 'Deviation-0-0',
-      status: 'needs_review',
-      decision: decision('accept'),
-    })
-    expect(orderDeckRows([returned, first, second], []).map((item) => item.key)).toEqual([
-      'Deviation-1-1',
-      'Deviation-2-2',
-      'Deviation-0-0',
-    ])
-  })
-
-  it('keeps returned cards in their incoming order', () => {
-    const one = row({ key: 'Deviation-0-1', status: 'needs_review', decision: decision('accept') })
-    const two = row({ key: 'Deviation-0-2', status: 'needs_review', decision: decision('accept') })
-    expect(orderDeckRows([one, two, first], []).map((item) => item.key)).toEqual([
-      'Deviation-1-1',
-      'Deviation-0-1',
-      'Deviation-0-2',
-    ])
-  })
-
-  it('lets an explicit pin bring a returned card to the front', () => {
-    const returned = row({
-      key: 'Deviation-0-0',
-      status: 'needs_review',
-      decision: decision('accept'),
-    })
-    expect(
-      orderDeckRows([returned, first], ['Deviation-0-0']).map((item) => item.key),
-    ).toEqual(['Deviation-0-0', 'Deviation-1-1'])
-  })
-
-  it('ignores duplicate pins and never duplicates a card', () => {
-    expect(
-      orderDeckRows([first, second], ['Deviation-2-2', 'Deviation-2-2']).map(
-        (item) => item.key,
-      ),
-    ).toEqual(['Deviation-2-2', 'Deviation-1-1'])
+describe('deckRowIdentity', () => {
+  it('treats one presence of a key as the same card and a reappearance as different', () => {
+    expect(deckRowIdentity(row())).toBe(deckRowIdentity(row()))
+    expect(deckRowIdentity(row())).not.toBe(deckRowIdentity(row({ epoch: 2 })))
   })
 })

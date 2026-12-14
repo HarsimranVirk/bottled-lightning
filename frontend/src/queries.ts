@@ -172,7 +172,7 @@ export function useItems(
 ): ReturnType<typeof useQuery<ItemsPage>> {
   return useQuery({
     queryKey: keys.items(route ?? '', filters, offset),
-    queryFn: () => api.items(route ?? '', { ...filters, limit, offset }),
+    queryFn: () => api.items(route ?? '', { ...filters, sort: 'last_seen', order: 'asc', limit, offset }),
     enabled: route !== null && enabled,
     refetchInterval: poll(10_000),
   })
@@ -413,11 +413,13 @@ export function useRetryExtraction(
   const client = useQueryClient()
   return useMutation({
     mutationFn: ({ key }) => api.retryExtraction(route ?? '', key),
-    onSuccess: (_job, { key }) => {
+    onSuccess: async (_job, { key }) => {
       if (route === null) return
-      void client.invalidateQueries({ queryKey: ['items', route] })
-      void client.invalidateQueries({ queryKey: keys.item(route, key) })
-      void client.invalidateQueries({ queryKey: ['jobs'] })
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['items', route] }),
+        client.invalidateQueries({ queryKey: keys.item(route, key) }),
+        client.invalidateQueries({ queryKey: ['jobs'] }),
+      ])
     },
   })
 }

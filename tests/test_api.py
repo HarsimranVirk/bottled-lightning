@@ -432,6 +432,7 @@ class ExtractionRetryTests(ApiTestCase):
         """The item stays needs_review while queued so the card can show progress."""
         self._needs_review()
         service, _registry, _workflow, jobs, _edits = self.build()
+        before = self.deps().items.require(WORKFLOW, KEY).last_seen
 
         job = service.retry_extraction(WORKFLOW, KEY)
 
@@ -439,6 +440,7 @@ class ExtractionRetryTests(ApiTestCase):
         self.assertEqual(job.status, "queued")
         item = self.deps().items.require(WORKFLOW, KEY)
         self.assertIs(item.status, WorkItemStatus.NEEDS_REVIEW)
+        self.assertGreater(item.last_seen, before)
         detail = service.get_item(WORKFLOW, KEY)
         self.assertIsNotNone(detail.extraction_job)
         assert detail.extraction_job is not None

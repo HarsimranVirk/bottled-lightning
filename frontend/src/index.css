@@ -112,6 +112,11 @@
   will-change: transform, opacity;
 }
 
+.deck-card-highlight {
+  outline: 3px solid var(--salt-accent-borderColor);
+  outline-offset: 3px;
+}
+
 .deck-card.deck-out-right {
   transform: translateX(140%) rotate(14deg);
   opacity: 0;

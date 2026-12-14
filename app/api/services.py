@@ -618,6 +618,7 @@ class WorkItemService:
                 409, "an active job already exists for this item", "job_active"
             )
 
+        self._items.touch(workflow.name, key, utcnow())
         self._items.reset_extraction(workflow.name, key)
         job = self._jobs.enqueue(workflow.name, JobKind.EXTRACT, key)
         return job_view(job)
