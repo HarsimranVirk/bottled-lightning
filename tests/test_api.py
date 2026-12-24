@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
+from unittest import mock
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import NamedTuple
 
 from fastapi.testclient import TestClient
 
+from app import config, updater
 from app.api.app import create_app
 from app.api.errors import ApiError
 from app.api.schemas import (
@@ -19,6 +22,7 @@ from app.api.schemas import (
     JobsPageView,
     NetworkView,
     QueueView,
+    ReleaseView,
     SessionView,
     SettingsView,
     SyncView,
@@ -71,7 +75,6 @@ def settings_for(root: Path) -> Settings:
         timeouts=TimeoutPolicy(),
         login_wait_s=1,
         headless=True,
-        update_policy="auto",
     )
 
 
@@ -525,8 +528,9 @@ class _FakeAdmin:
     """AdminPort stub: the API tests only need the read shapes."""
 
     def __init__(self) -> None:
-        """Start on the default network profile."""
+        """Start on the default network profile with no install requested yet."""
         self._profile = NetworkProfile.DEFAULT
+        self.installed_tag: str | None = None
 
     def settings(self) -> SettingsView:
         """The current profile and its presets, built like the real service."""
@@ -583,9 +587,21 @@ class _FakeAdmin:
         """No update pending in API tests."""
         return UpdateStatusView(status="up-to-date", update_available=False)
 
-    def install_update(self, *, auto: bool = False) -> UpdateStatusView:
-        """Same as the status; install behaviour is covered elsewhere."""
-        return self.update_status()
+    def list_releases(self) -> list[ReleaseView]:
+        """Two releases: the running one and the one before it."""
+        return [
+            ReleaseView(
+                tag="v0.5.6",
+                published_at=datetime.now(UTC),
+                installed=True,
+            ),
+            ReleaseView(tag="v0.5.5", published_at=None, installed=False),
+        ]
+
+    def install_update(self, tag: str | None = None) -> UpdateStatusView:
+        """Record the requested tag; the install itself is covered elsewhere."""
+        self.installed_tag = tag
+        return UpdateStatusView(status="installing", update_available=True, latest=tag)
 
     def jobs(
         self,
@@ -741,6 +757,38 @@ class HistoryServiceTests(ApiTestCase):
         self.assertTrue(body["lanEnabled"])
 
 
+class UpdateApiTests(ApiTestCase):
+    """Release listing and install-by-tag routes."""
+
+    def test_lists_releases_with_the_running_one_marked(self) -> None:
+        """`GET /api/updates/releases` feeds the home-card picker."""
+        service, registry, _workflow, _jobs, _edits = self.build()
+        client = TestClient(create_app(registry, service, _FakeAdmin()))
+
+        response = client.get("/api/updates/releases")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [(r["tag"], r["installed"]) for r in response.json()],
+            [("v0.5.6", True), ("v0.5.5", False)],
+        )
+
+    def test_install_accepts_an_explicit_tag(self) -> None:
+        """`POST /api/updates/installations` carries the chosen release to the service."""
+        service, registry, _workflow, _jobs, _edits = self.build()
+        admin = _FakeAdmin()
+        client = TestClient(create_app(registry, service, admin))
+
+        chosen = client.post("/api/updates/installations", json={"tag": "v0.5.5"})
+        self.assertEqual(chosen.status_code, 202)
+        self.assertEqual(chosen.json()["status"], "installing")
+        self.assertEqual(admin.installed_tag, "v0.5.5")
+
+        newest = client.post("/api/updates/installations")
+        self.assertEqual(newest.status_code, 202)
+        self.assertIsNone(admin.installed_tag)
+
+
 class RouteTests(ApiTestCase):
     def test_route_table_matches_the_api_document(self) -> None:
         service, registry, _workflow, _jobs, _edits = self.build()
@@ -767,6 +815,8 @@ class RouteTests(ApiTestCase):
             ("GET", "/api/workers"),
             ("PATCH", "/api/workers"),
             ("GET", "/api/updates"),
+            ("GET", "/api/updates/releases"),
+            ("POST", "/api/updates/installations"),
             ("GET", "/api/network"),
             ("GET", "/api/settings"),
             ("PATCH", "/api/settings"),
@@ -975,45 +1025,50 @@ class _AdminStack(NamedTuple):
     source: _SyncSource
 
 
+def _build_admin(case: ApiTestCase) -> _AdminStack:
+    """Wire a real ``AdminService`` over stub browser pieces on ``case``'s DB."""
+    settings = settings_for(case.tmp_path)
+    deps = case.deps()
+    workflow = build_workflow(settings, deps)
+    registry = WorkflowRegistry()
+    registry.register(workflow)
+    sessions = SessionRepository(case.db)
+    provider = SessionProvider(sessions, settings)
+    jobs = JobRepository(case.db)
+    auth = AuthGate(jobs, deps.events)
+    runtime = _RecordingRuntime(settings, provider)
+    runs = SyncRunRepository(case.db)
+    closure = ClosureResolver(deps.items, jobs, deps.events)
+    reconciler = Reconciler(
+        workflow, deps.items, jobs, deps.attributes, deps.refs, runs, closure
+    )
+    source = _SyncSource()
+    watcher = ListWatcher(workflow, source, reconciler, deps.events, auth, 30.0)
+    worker = Worker(
+        "w0", registry, deps.items, jobs, deps.events, auth, runtime, closure
+    )
+    dispatcher = Dispatcher(jobs, worker, auth, settings)
+    admin = AdminService(
+        settings,
+        runtime,
+        provider,
+        sessions,
+        runs,
+        jobs,
+        auth,
+        dispatcher,
+        {workflow.name: watcher},
+        registry,
+    )
+    return _AdminStack(admin, runtime, sessions, provider, auth, source)
+
+
 class AdminSyncTests(ApiTestCase):
     """Manual refresh refusal and the one spawned cycle (D-06, FR-2.13)."""
 
     def build_admin(self) -> _AdminStack:
-        """Wire a real ``AdminService`` over stub browser pieces on this test's DB."""
-        settings = settings_for(self.tmp_path)
-        deps = self.deps()
-        workflow = build_workflow(settings, deps)
-        registry = WorkflowRegistry()
-        registry.register(workflow)
-        sessions = SessionRepository(self.db)
-        provider = SessionProvider(sessions, settings)
-        jobs = JobRepository(self.db)
-        auth = AuthGate(jobs, deps.events)
-        runtime = _RecordingRuntime(settings, provider)
-        runs = SyncRunRepository(self.db)
-        closure = ClosureResolver(deps.items, jobs, deps.events)
-        reconciler = Reconciler(
-            workflow, deps.items, jobs, deps.attributes, deps.refs, runs, closure
-        )
-        source = _SyncSource()
-        watcher = ListWatcher(workflow, source, reconciler, deps.events, auth, 30.0)
-        worker = Worker(
-            "w0", registry, deps.items, jobs, deps.events, auth, runtime, closure
-        )
-        dispatcher = Dispatcher(jobs, worker, auth, settings)
-        admin = AdminService(
-            settings,
-            runtime,
-            provider,
-            sessions,
-            runs,
-            jobs,
-            auth,
-            dispatcher,
-            {workflow.name: watcher},
-            registry,
-        )
-        return _AdminStack(admin, runtime, sessions, provider, auth, source)
+        """Build the admin stack for this test's DB."""
+        return _build_admin(self)
 
     def save_snapshot(self, stack: _AdminStack) -> None:
         """Store a cookie-less snapshot: enough to look logged in to the pre-check."""
@@ -1059,6 +1114,95 @@ class AdminSyncTests(ApiTestCase):
         asyncio.run(stack.runtime.factories[0]())
         self.assertEqual(stack.source.opens, 1)
         self.assertEqual(stack.source.calls, 1)
+
+
+class UpdateInstallTests(ApiTestCase):
+    """Install requests: 404 for unknown tags, 202 + waiting while jobs run."""
+
+    release = updater.Release(
+        tag="v0.5.5",
+        published_at=datetime(2026, 10, 1, tzinfo=UTC),
+        download_url="https://github.com/o/r/releases/download/v0.5.5/w.whl",
+        sha256="aa",
+    )
+
+    def build_admin(self) -> _AdminStack:
+        """Build the admin stack for this test's DB."""
+        return _build_admin(self)
+
+    def test_unknown_tag_is_404(self) -> None:
+        """A tag GitHub does not have never starts an install."""
+        stack = self.build_admin()
+        with (
+            mock.patch.object(config, "IS_SOURCE_CHECKOUT", False),
+            mock.patch.object(updater, "release_by_tag", return_value=None),
+            self.assertRaises(ApiError) as caught,
+        ):
+            stack.admin.install_update("v9.9.9")
+        self.assertEqual(caught.exception.status_code, 404)
+        self.assertEqual(caught.exception.code, "release_not_found")
+
+    def test_source_checkout_is_409(self) -> None:
+        """A dev checkout cannot self-install without the explicit override."""
+        stack = self.build_admin()
+        with (
+            mock.patch.object(config, "IS_SOURCE_CHECKOUT", True),
+            mock.patch.object(config, "UPDATE_ALLOW_SOURCE", False),
+            self.assertRaises(ApiError) as caught,
+        ):
+            stack.admin.install_update("v0.5.5")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(caught.exception.code, "update_blocked")
+
+    def test_installs_immediately_when_idle(self) -> None:
+        """An idle queue publishes installing and hands the tag to the install thread."""
+        stack = self.build_admin()
+        with (
+            mock.patch.object(config, "IS_SOURCE_CHECKOUT", False),
+            mock.patch.object(updater, "release_by_tag", return_value=self.release),
+            mock.patch.object(updater, "apply_pending", return_value={}) as apply,
+        ):
+            result = stack.admin.install_update("v0.5.5")
+            for _ in range(100):
+                if apply.called:
+                    break
+                time.sleep(0.01)
+            apply.assert_called_once_with(
+                guard=stack.admin._update_block_reason,
+                stop=stack.admin._stop_for_restart,
+                tag="v0.5.5",
+            )
+        self.assertEqual(result.status, "installing")
+        self.assertEqual(result.latest, "v0.5.5")
+
+    def test_queues_behind_running_jobs(self) -> None:
+        """A busy queue answers 202 with `waiting` and the reason, never an error."""
+        stack = self.build_admin()
+        with (
+            mock.patch.object(config, "IS_SOURCE_CHECKOUT", False),
+            mock.patch.object(updater, "release_by_tag", return_value=self.release),
+            mock.patch.object(updater, "apply_pending", return_value={}),
+            mock.patch.object(
+                AdminService, "_update_block_reason", return_value="jobs are running"
+            ),
+        ):
+            result = stack.admin.install_update("v0.5.5")
+        self.assertEqual(result.status, "waiting")
+        self.assertEqual(result.detail, "jobs are running")
+        self.assertEqual(result.latest, "v0.5.5")
+
+    def test_startup_check_is_spawned_once(self) -> None:
+        """Startup schedules one non-blocking update check with force enabled."""
+        stack = self.build_admin()
+        stack.admin.start_update_check()
+        self.assertEqual(len(stack.runtime.factories), 1)
+
+        with mock.patch.object(
+            updater, "check_for_update", return_value={}
+        ) as check:
+            asyncio.run(stack.runtime.factories[0]())
+
+        check.assert_called_once_with(force=True)
 
 
 if __name__ == "__main__":

@@ -9,41 +9,101 @@ permissions:
   contents: write
 
 jobs:
-  wheel:
+  release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Build frontend
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Guard tag
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit(f"tag {tag!r} must look like vX.Y.Z")
+
+          sha = os.environ["GITHUB_SHA"]
+          subprocess.run(["git", "fetch", "--quiet", "origin", "main"], check=True)
+          ancestor = subprocess.run(
+              ["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=False
+          )
+          if ancestor.returncode != 0:
+              raise SystemExit(f"{tag} points at {sha}, which is not on main")
+          print(f"tag {tag} is on main at {sha}")
+          PY
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run Python gates
+        run: |
+          python -m unittest discover -s tests
+          mypy --strict app tests
+          ruff check app/ frontend/
+
+      - name: Run frontend gates and build
         working-directory: frontend
         run: |
           npm ci
+          npm test -- --run
           npm run build
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
+      - name: Stamp tag version into app/__init__.py
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          init = Path("app/__init__.py")
+          stamped, count = re.subn(
+              r'__version__\s*=\s*"[^"]*"', f'__version__ = "{version}"', init.read_text()
+          )
+          if count != 1:
+              raise SystemExit(f"expected exactly one __version__ line, found {count}")
+          init.write_text(stamped)
+          print(f"stamped {tag} -> {version}")
+          PY
 
       - name: Build wheel
-        run: |
-          python -m pip install --upgrade build
-          python -m build --wheel
+        run: python -m build --wheel
 
-      - name: Guard version/tag match
+      - name: Verify wheel version
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          VERSION="$(python -c 'import app; print(app.__version__)')"
-          echo "tag=$TAG app.__version__=$VERSION"
-          if [ "$TAG" != "$VERSION" ]; then
-            echo "::error::tag v$TAG does not match app/__init__.py __version__ $VERSION"
-            exit 1
-          fi
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from app.updater import verify_wheel
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          wheels = sorted(Path("dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one wheel in dist/, found {len(wheels)}")
+          verify_wheel(wheels[0], expected_version=tag)
+          print(f"{wheels[0].name} carries {tag}")
+          PY
 
       - name: Checksums + launcher bundle
         run: |
@@ -54,7 +114,7 @@ jobs:
             start.command start.bat fetch_release.py
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.whl

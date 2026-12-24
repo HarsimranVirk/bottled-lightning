@@ -2,6 +2,7 @@
 
 import email.message
 import json
+import sqlite3
 import ssl
 import tempfile
 import unittest
@@ -77,7 +78,6 @@ class CheckTests(unittest.TestCase):
         self.state_file = Path(tmp.name) / "update_state.json"
         for patch in (
             mock.patch.object(config, "UPDATE_STATE_FILE", self.state_file),
-            mock.patch.object(config, "UPDATE_POLICY", "auto"),
             mock.patch.object(updater, "current_version", return_value="0.3.0"),
         ):
             patch.start()
@@ -176,17 +176,6 @@ class CheckTests(unittest.TestCase):
 
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(result["latest"], "v0.5.0")
-
-    def test_disabled_policy_skips_network(self) -> None:
-        """Policy off never calls GitHub."""
-        fetch = mock.Mock()
-        with (
-            mock.patch.object(config, "UPDATE_POLICY", "off"),
-            mock.patch.object(updater, "_fetch_json", fetch),
-        ):
-            result = updater.check_for_update(force=True)
-        self.assertEqual(result["status"], "disabled")
-        fetch.assert_not_called()
 
     def test_failure_is_not_cached(self) -> None:
         """A failed check is published but never written to the cache.
@@ -293,6 +282,95 @@ class WheelTests(unittest.TestCase):
         )
 
 
+class ReleaseTests(unittest.TestCase):
+    """Release listing and lookup."""
+
+    @staticmethod
+    def _payload(tag: str, **overrides: JsonValue) -> dict[str, JsonValue]:
+        """A GitHub release object with one wheel asset."""
+        base: dict[str, JsonValue] = {
+            "tag_name": tag,
+            "published_at": "2026-11-14T00:00:00Z",
+            "draft": False,
+            "assets": [
+                {
+                    "name": f"bottled_lightning-{tag.removeprefix('v')}-py3-none-any.whl",
+                    "browser_download_url": f"https://github.com/o/r/releases/download/{tag}/w.whl",
+                    "digest": "sha256:deadbeef",
+                }
+            ],
+        }
+        base.update(overrides)
+        return base
+
+    def test_release_by_tag_found(self) -> None:
+        """A published release resolves to its tag, URL and digest."""
+        with mock.patch.object(updater, "_fetch_json", return_value=self._payload("v0.5.6")):
+            release = updater.release_by_tag("v0.5.6")
+        assert release is not None
+        self.assertEqual(release.tag, "v0.5.6")
+        self.assertEqual(release.sha256, "deadbeef")
+
+    def test_release_by_tag_missing_is_none(self) -> None:
+        """A 404 means the tag does not exist, not an error."""
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 404, "Not Found", email.message.Message(), None
+        )
+        self.addCleanup(error.close)
+        with mock.patch.object(updater, "_fetch_json", side_effect=error):
+            self.assertIsNone(updater.release_by_tag("v9.9.9"))
+
+    def test_release_by_tag_without_wheel_raises(self) -> None:
+        """A release with no wheel cannot be installed."""
+        payload = self._payload("v0.5.6", assets=[])
+        with mock.patch.object(updater, "_fetch_json", return_value=payload):
+            with self.assertRaises(updater.UpdateError):
+                updater.release_by_tag("v0.5.6")
+
+    def test_list_releases_asks_for_five_and_skips_drafts(self) -> None:
+        """The picker only ever sees the latest five usable releases."""
+        fetch = mock.Mock(
+            return_value=[
+                self._payload("v0.5.6"),
+                self._payload("v0.5.5", draft=True),
+                self._payload("v0.5.4", assets=[]),
+            ]
+        )
+        with mock.patch.object(updater, "_fetch_json_value", fetch):
+            releases = updater.list_releases()
+        self.assertIn("per_page=5", fetch.call_args.args[0])
+        self.assertEqual([release.tag for release in releases], ["v0.5.6"])
+
+    def test_wheel_schema_version(self) -> None:
+        """The schema version is read from the wheel; a wheel without it yields None."""
+        with_schema = _wheel("bottled_lightning-0.5.6-py3-none-any.whl", "0.5.6")
+        with zipfile.ZipFile(with_schema, "a") as archive:
+            archive.writestr("app/db/schema.py", "SCHEMA_VERSION = 6\n")
+        self.assertEqual(updater._wheel_schema_version(with_schema), 6)
+        self.assertIsNone(updater._wheel_schema_version(_wheel("bare.whl", "0.5.6")))
+
+
+class SnapshotTests(unittest.TestCase):
+    """The automatic pre-rollback database snapshot."""
+
+    def test_older_wheel_schema_snapshots_a_newer_database(self) -> None:
+        """Rolling a schema-6 database back to a schema-4 wheel leaves a restore point."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "app.db"
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
+        conn.close()
+        wheel = _wheel("bottled_lightning-0.3.0-py3-none-any.whl", "0.3.0")
+        with zipfile.ZipFile(wheel, "a") as archive:
+            archive.writestr("app/db/schema.py", "SCHEMA_VERSION = 4\n")
+        with mock.patch.object(config, "DB_PATH", db):
+            updater._snapshot_before_downgrade(wheel, "v0.3.0")
+        written = list((Path(tmp.name) / "db-backups").glob("app-*-to-v0.3.0-*.db"))
+        self.assertEqual(len(written), 1)
+
+
 class ApplyTests(unittest.TestCase):
     """The install pipeline, with network, pip and exec all mocked."""
 
@@ -323,14 +401,55 @@ class ApplyTests(unittest.TestCase):
         base.update(overrides)
         return base
 
-    def test_guard_blocks_before_any_network(self) -> None:
-        """A blocking guard cancels the install without a check."""
-        check = mock.Mock()
-        with mock.patch.object(updater, "check_for_update", check):
-            result = updater.apply_pending(guard=lambda: "jobs are running")
-        self.assertEqual(result["status"], "blocked")
-        self.assertEqual(result["detail"], "jobs are running")
-        check.assert_not_called()
+    def test_waits_for_the_queue_then_installs(self) -> None:
+        """A click during a running queue waits, then installs once the guard clears."""
+        reasons = iter(["jobs are running", None])
+        with (
+            mock.patch.object(updater, "check_for_update", return_value=self._release()),
+            mock.patch.object(updater, "_download"),
+            mock.patch.object(updater, "sha256_file", return_value="aa"),
+            mock.patch.object(updater, "verify_wheel"),
+            mock.patch.object(updater, "_install"),
+            mock.patch.object(updater, "_restart"),
+            mock.patch("app.updater.time.sleep") as sleep,
+        ):
+            result = updater.apply_pending(guard=lambda: next(reasons))
+        self.assertEqual(result["status"], "installed")
+        sleep.assert_called_once_with(updater._WAIT_POLL_SECONDS)
+
+    def test_installs_an_older_release_by_tag(self) -> None:
+        """A rollback installs the chosen tag even though it is older than the build."""
+        release = updater.Release(
+            tag="v0.3.0",
+            published_at=datetime(2026, 1, 1, tzinfo=UTC),
+            download_url="https://github.com/o/r/releases/download/v0.3.0/x.whl",
+            sha256="aa",
+        )
+        with (
+            mock.patch.object(updater, "release_by_tag", return_value=release) as by_tag,
+            mock.patch.object(updater, "_download"),
+            mock.patch.object(updater, "sha256_file", return_value="aa"),
+            mock.patch.object(updater, "verify_wheel") as verify,
+            mock.patch.object(updater, "_snapshot_before_downgrade"),
+            mock.patch.object(updater, "_install"),
+            mock.patch.object(updater, "_restart") as restart,
+        ):
+            result = updater.apply_pending(tag="v0.3.0")
+        self.assertEqual(result["status"], "installed")
+        by_tag.assert_called_once_with("v0.3.0")
+        self.assertEqual(verify.call_args.kwargs["expected_version"], "v0.3.0")
+        restart.assert_called_once()
+
+    def test_unknown_tag_fails_without_installing(self) -> None:
+        """A tag GitHub does not have publishes a failure and installs nothing."""
+        with (
+            mock.patch.object(updater, "release_by_tag", return_value=None),
+            mock.patch.object(updater, "_install") as install,
+        ):
+            result = updater.apply_pending(tag="v9.9.9")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("v9.9.9", str(result["error"]))
+        install.assert_not_called()
 
     def test_digest_mismatch_is_reported(self) -> None:
         """A wheel whose digest differs is never installed."""

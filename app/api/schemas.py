@@ -451,29 +451,51 @@ class VersionView(ApiModel):
     """The running application version (footer display)."""
 
     version: str
-    """Version from ``app/__init__.py``, e.g. ``2.7.0``."""
+    """Version from ``app/__init__.py``: the stamped release tag, or ``0.0.0.dev0`` in a
+    source checkout."""
 
 
 class UpdateStatusView(ApiModel):
-    """Update-check result (a typed projection of ``app.updater``'s payload)."""
+    """Update-check or install result (a typed projection of ``app.updater``'s payload)."""
 
     status: str
-    """``idle``, ``up-to-date``, ``update-available``, ``disabled`` or ``failed``."""
+    """``idle``, ``up-to-date``, ``update-available``, ``waiting``, ``installing``,
+    ``installed`` or ``failed``."""
 
     update_available: bool = False
     """Convenience flag for the UI: true only when a newer release was verified."""
 
     detail: str | None = None
-    """Human-readable summary of the check, e.g. the version found."""
+    """Human-readable summary: the check result, or why a queued install is waiting."""
 
     error: str | None = None
-    """Failure text when the check itself could not complete."""
+    """Failure text when the check or install itself could not complete."""
 
     latest: str | None = None
-    """Version string of the newest release seen, when one was found."""
+    """Tag of the newest release seen, or of the release being waited for/installed."""
 
     download_url: str | None = None
     """GitHub release asset URL the updater would install from."""
+
+
+class ReleaseView(ApiModel):
+    """One release the home-card picker can install, newest first."""
+
+    tag: str
+    """Release tag as GitHub reports it, e.g. ``v0.5.6``."""
+
+    published_at: datetime | None = None
+    """Publish timestamp, or ``None`` when GitHub sent none."""
+
+    installed: bool = False
+    """Whether this release is the one currently running (set server-side)."""
+
+
+class ReleaseInstallBody(ApiModel):
+    """Install request body: which release to install."""
+
+    tag: str | None = None
+    """Release tag to install, e.g. ``v0.5.6``; ``None`` installs the newest release."""
 
 
 class NetworkView(ApiModel):

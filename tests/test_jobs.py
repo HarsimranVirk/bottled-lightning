@@ -170,7 +170,6 @@ class JobTestCase(DbTestCase):
             timeouts=TimeoutPolicy(),
             login_wait_s=1,
             headless=True,
-            update_policy="auto",
         )
 
     def create_item(self, key: str = "Deviation-1-1") -> WorkItem:

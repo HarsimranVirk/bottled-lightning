@@ -24,6 +24,7 @@ import type {
   PurgeResult,
   PurgeScope,
   QueueView,
+  Release,
   SessionView,
   SettingsView,
   SyncView,
@@ -336,10 +337,25 @@ export function useUpdates(): ReturnType<typeof useQuery<UpdateStatus>> {
   })
 }
 
-export function useInstallUpdate(): ReturnType<typeof useMutation<UpdateStatus>> {
+/** The newest five releases the picker offers, with the running one marked. */
+export function useReleases(): ReturnType<typeof useQuery<Release[]>> {
+  return useQuery({
+    queryKey: ['releases'],
+    queryFn: () => api.releases(),
+    staleTime: 60_000,
+  })
+}
+
+/**
+ * Install a release (`tag`), or the newest one when omitted.
+ *
+ * The server queues the install behind running jobs and answers `202` with the new status,
+ * so the cache update is what makes the card switch to "waiting" / "installing".
+ */
+export function useInstallUpdate(): ReturnType<typeof useMutation<UpdateStatus, Error, string | undefined>> {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: () => api.installUpdate(),
+    mutationFn: (tag) => api.installUpdate(tag),
     onSuccess: (status) => client.setQueryData(['updates'], status),
   })
 }
@@ -348,7 +364,7 @@ export function useInstallUpdate(): ReturnType<typeof useMutation<UpdateStatus>>
  * Force an update check after a failure.
  *
  * A failed check is never cached server-side, but the card has no other way to retry
- * before the 10-minute auto loop tick; the response replaces the shown status.
+ * before the 10-minute background check tick; the response replaces the shown status.
  */
 export function useCheckUpdate(): ReturnType<typeof useMutation<UpdateStatus>> {
   const client = useQueryClient()

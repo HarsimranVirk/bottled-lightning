@@ -1,3 +1,3 @@
-"""Package marker; the release version is the single source of truth."""
+"""Package marker; the git tag is the release version (CI stamps it into the wheel)."""
 
-__version__ = "0.5.7"
+__version__ = "0.0.0.dev0"

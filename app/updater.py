@@ -8,13 +8,16 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,6 +29,7 @@ type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, J
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "Release",
     "UpdateError",
     "_fetch_json",
     "_validate_url",
@@ -33,12 +37,38 @@ __all__ = [
     "check_for_update",
     "current_version",
     "is_newer",
+    "list_releases",
     "mark_installing",
+    "mark_waiting",
+    "release_by_tag",
     "select_wheel_asset",
     "sha256_file",
     "status",
     "verify_wheel",
 ]
+
+_WAIT_POLL_SECONDS = 2.0
+"""How often a queued install re-checks the guard while jobs are running."""
+
+_BACKUP_DIR_NAME = "db-backups"
+"""Subdirectory of the data dir that holds the automatic pre-rollback snapshots."""
+
+
+@dataclass(frozen=True)
+class Release:
+    """One GitHub release and the wheel asset the updater installs from."""
+
+    tag: str
+    """Release tag as GitHub reports it, e.g. ``v0.5.6``."""
+
+    published_at: datetime | None
+    """Publish timestamp, or ``None`` when GitHub sent none or sent it unparseable."""
+
+    download_url: str
+    """Browser download URL of the wheel asset; already validated as GitHub-hosted."""
+
+    sha256: str | None
+    """Hex digest from the asset's GitHub ``digest`` field, or ``None`` when absent."""
 
 
 class UpdateError(Exception):
@@ -146,14 +176,26 @@ def verify_wheel(path: Path, expected_version: str | None = None) -> None:
                 raise UpdateError(f"version mismatch: {ver} != {ev}")
 
 
-def _fetch_json(url: str, timeout: int = 30) -> dict[str, JsonValue]:
-    """GET a JSON object from the GitHub API."""
+def _fetch_json_value(url: str, timeout: int = 30) -> JsonValue:
+    """GET and decode a JSON object or array from the GitHub API.
+
+    Raises ``UpdateError`` for anything that is not JSON, ``urllib``/``OSError`` for a
+    transport failure — the callers turn both into an operator-readable status.
+    """
     req = urllib.request.Request(url, headers={"User-Agent": "bottled-lightning"})
     with urllib.request.urlopen(req, timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise UpdateError("invalid json")
-        return payload
+        payload: JsonValue = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, (dict, list)):
+        raise UpdateError("invalid json")
+    return payload
+
+
+def _fetch_json(url: str, timeout: int = 30) -> dict[str, JsonValue]:
+    """GET a JSON object from the GitHub API."""
+    payload = _fetch_json_value(url, timeout)
+    if not isinstance(payload, dict):
+        raise UpdateError("invalid json")
+    return payload
 
 
 def _state_file() -> Path:
@@ -207,9 +249,8 @@ def _set_status(status: str, detail: str = "", **fields: JsonValue) -> None:
 def _publish(result: dict[str, JsonValue]) -> None:
     """Copy the operator-visible fields of a result into the in-memory status.
 
-    Runs under ``_state_lock`` on the calling thread (FastAPI threadpool for a manual
-    check, the ``sf-auto-update`` thread for the loop). Only scalars move, so a loose
-    payload can never smuggle a container into ``_state``.
+    Runs under ``_state_lock`` on the calling thread (startup or a manual check). Only
+    scalars move, so a loose payload can never smuggle a container into ``_state``.
     """
     with _state_lock:
         for k, v in result.items():
@@ -276,6 +317,95 @@ def _asset_records(value: JsonValue) -> list[dict[str, str]]:
     return records
 
 
+def _parse_release(payload: dict[str, JsonValue]) -> Release | None:
+    """Turn a GitHub release object into a ``Release``, or ``None`` when it is unusable.
+
+    One parser for every caller (``check_for_update``, ``list_releases``,
+    ``release_by_tag``) so the asset and digest are picked the same way everywhere. A draft,
+    a release without a tag or without a wheel yields ``None``; a wheel that is not hosted by
+    GitHub raises ``UpdateError``.
+    """
+    if bool(payload.get("draft")):
+        return None
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str) or not tag:
+        return None
+    wheel = select_wheel_asset(_asset_records(payload.get("assets")))
+    if wheel is None:
+        return None
+    url = _validate_url(wheel.get("browser_download_url", ""))
+    digest = str(wheel.get("digest", ""))
+    sha = digest.removeprefix("sha256:") if digest.startswith("sha256:") else None
+    return Release(
+        tag=tag,
+        published_at=_parse_timestamp(payload.get("published_at")),
+        download_url=url,
+        sha256=sha,
+    )
+
+
+def _parse_timestamp(value: JsonValue) -> datetime | None:
+    """GitHub's ISO-8601 ``published_at`` as a datetime, or ``None`` when absent/garbled.
+
+    Example: ``"2026-11-14T10:31:12Z"`` -> ``datetime(2026, 11, 14, 10, 31, 12, tzinfo=UTC)``.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def list_releases() -> list[Release]:
+    """The newest five published releases that carry a usable wheel, newest first.
+
+    Reads ``GET /repos/{repo}/releases?per_page=5``: the home-card picker only ever offers
+    the latest five, so an old release is never one click away. Raises ``UpdateError`` when
+    GitHub cannot be read, so the route can report it. Example:
+    ``[Release(tag="v0.5.6", published_at="2026-11-14T...", ...), Release(tag="v0.5.5", ...)]``.
+    """
+    url = f"https://api.github.com/repos/{_github_repo()}/releases?per_page=5"
+    try:
+        payload = _fetch_json_value(url)
+    except (urllib.error.HTTPError, OSError, ValueError) as exc:
+        raise UpdateError(f"could not list releases: {_reason(exc)}") from exc
+    if not isinstance(payload, list):
+        raise UpdateError("could not list releases: invalid json")
+    releases: list[Release] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        try:
+            release = _parse_release(item)
+        except UpdateError:
+            logger.warning("skipping a release whose wheel is not GitHub-hosted")
+            continue
+        if release is not None:
+            releases.append(release)
+    return releases
+
+
+def release_by_tag(tag: str) -> Release | None:
+    """The wheel-bearing release tagged ``tag``, or ``None`` when GitHub has no such release.
+
+    Raises ``UpdateError`` when GitHub cannot be read or the tag has no usable wheel.
+    """
+    url = f"https://api.github.com/repos/{_github_repo()}/releases/tags/{tag}"
+    try:
+        payload = _fetch_json(url)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise UpdateError(f"could not read release {tag}: {_reason(exc)}") from exc
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f"could not read release {tag}: {_reason(exc)}") from exc
+    release = _parse_release(payload)
+    if release is None:
+        raise UpdateError(f"release {tag} has no wheel asset")
+    return release
+
+
 def _reason(error: BaseException) -> str:
     """One operator-readable line for a failed check or download.
 
@@ -324,21 +454,14 @@ def _failed(reason: str, detail: str | None = None) -> dict[str, JsonValue]:
 
 
 def check_for_update(force: bool = False) -> dict[str, JsonValue]:
-    """Ask GitHub for the latest release and describe what the app should do.
+    """Ask GitHub for the latest release and report whether it is newer than this build.
 
+    Check-only: the result is shown to the operator, nothing is downloaded or installed.
     Never raises: a missing repo, network failure or malformed release is a normal
     ``failed`` result that the UI reports. Results are cached in the update state
     file unless ``force`` is set.
     """
     result: dict[str, JsonValue]
-    if config.UPDATE_POLICY == "off":
-        result = {
-            "status": "disabled",
-            "update_available": False,
-            "detail": "updates disabled",
-        }
-        _finish(result)
-        return result
     if not force:
         cached = _cached_check()
         if cached is not None:
@@ -365,29 +488,24 @@ def check_for_update(force: bool = False) -> dict[str, JsonValue]:
         return result
 
     tag = str(payload.get("tag_name", ""))
-    wheel = select_wheel_asset(_asset_records(payload.get("assets")))
-    if wheel is None:
-        result = _failed("missing wheel asset")
-        _finish(result)
-        return result
-
-    download_url = wheel.get("browser_download_url", "")
     try:
-        _validate_url(download_url)
+        release = _parse_release(payload)
     except UpdateError as e:
         result = _failed(str(e))
         _finish(result)
         return result
+    if release is None:
+        result = _failed("missing wheel asset")
+        _finish(result)
+        return result
 
     available = is_newer(tag, current_version())
-    digest = str(wheel.get("digest", ""))
-    sha = digest.removeprefix("sha256:") if digest.startswith("sha256:") else None
     result = {
         "status": "update-available" if available else "up-to-date",
         "update_available": available,
-        "latest": tag,
-        "download_url": download_url,
-        "sha256": sha,
+        "latest": release.tag,
+        "download_url": release.download_url,
+        "sha256": release.sha256,
         "error": None,
         "detail": "ok",
     }
@@ -396,12 +514,27 @@ def check_for_update(force: bool = False) -> dict[str, JsonValue]:
 
 
 def mark_installing(latest: str) -> None:
-    """Publish the installing state before the background install thread starts."""
+    """Publish the installing state before the download starts."""
     _set_status(
         "installing",
         f"installing {latest}",
         update_available=True,
         latest=latest,
+        error=None,
+    )
+
+
+def mark_waiting(tag: str, reason: str) -> None:
+    """Publish the queued state: the install waits for ``reason`` (e.g. "jobs are running").
+
+    ``detail`` carries the reason so the home card can say why nothing has restarted yet;
+    ``latest`` is the release actually queued, not necessarily a newer one.
+    """
+    _set_status(
+        "waiting",
+        reason,
+        update_available=True,
+        latest=tag,
         error=None,
     )
 
@@ -447,35 +580,107 @@ def _restart() -> None:
     os.execv(sys.executable, [sys.executable, "-m", "app.main", *sys.argv[1:]])
 
 
-def apply_pending(
-    guard: Callable[[], str | None] | None = None,
-    stop: Callable[[], None] | None = None,
-) -> dict[str, JsonValue]:
-    """
-    Download, verify and install the pending wheel, then restart.
+def _target(tag: str | None) -> tuple[str, str, str | None] | None:
+    """The ``(download_url, tag, sha256)`` the install should use, or ``None`` for no target.
 
-    Called on a background thread by ``AdminService``. ``guard`` is re-checked here so a
-    job that starts between the request and the download still cancels the install;
-    ``stop`` closes the browser before the process is replaced. Never raises: every
-    failure is published as a ``failed`` status and leaves the current app running.
+    ``tag=None`` means the newest release, and only when it is newer than this build;
+    an explicit ``tag`` installs that release whether it is newer or older (rollback).
+    Raises ``UpdateError`` when the release has no usable wheel.
     """
-    if guard is not None:
-        reason = guard()
-        if reason is not None:
-            _set_status("blocked", reason)
-            return status()
-
+    if tag is not None:
+        release = release_by_tag(tag)
+        if release is None:
+            raise UpdateError(f"release {tag} not found")
+        return release.download_url, release.tag, release.sha256
     result = check_for_update(force=True)
     if not bool(result.get("update_available")):
-        return status()
+        return None
     url = result.get("download_url")
     latest = result.get("latest")
     if not isinstance(url, str) or not isinstance(latest, str):
-        _set_status("failed", "release has no wheel URL", error="release has no wheel URL")
-        return status()
-
+        raise UpdateError("release has no wheel URL")
     digest = result.get("sha256")
     expected = digest.lower() if isinstance(digest, str) else None
+    return url, latest, expected
+
+
+def _wheel_schema_version(path: Path) -> int | None:
+    """The ``SCHEMA_VERSION`` constant inside a wheel's ``app/db/schema.py``.
+
+    ``None`` when the wheel has no such file or no such line, so an unreadable wheel never
+    blocks an install. A wheel built from a code base at schema 6 returns ``6``.
+    """
+    try:
+        with zipfile.ZipFile(path) as archive:
+            source = archive.read("app/db/schema.py").decode("utf-8", errors="replace")
+    except (KeyError, OSError):
+        return None
+    match = re.search(r"^SCHEMA_VERSION\s*=\s*(\d+)\s*$", source, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def _database_schema_version() -> int:
+    """The local database's ``PRAGMA user_version``, or ``0`` when there is no database yet."""
+    if not config.DB_PATH.exists():
+        return 0
+    with sqlite3.connect(config.DB_PATH) as conn:
+        row = conn.execute("PRAGMA user_version").fetchone()
+    return int(str(row[0])) if row is not None else 0
+
+
+def _snapshot_before_downgrade(path: Path, tag: str) -> None:
+    """Copy the database aside when the wheel's schema is older than the local one.
+
+    A rollback over a migrated database is allowed and needs no user action: the SQLite
+    online backup leaves a restore point at
+    ``data/db-backups/app-<running version>-to-<tag>-<utc stamp>.db``. Failures are logged
+    and swallowed — the snapshot is a safety net, never a gate on the install.
+    """
+    target = _wheel_schema_version(path)
+    if target is None or target >= _database_schema_version():
+        return
+    directory = config.DB_PATH.parent / _BACKUP_DIR_NAME
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    destination = directory / f"app-{current_version()}-to-{tag}-{stamp}.db"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(config.DB_PATH) as source, sqlite3.connect(destination) as copy:
+            source.backup(copy)
+    except (OSError, sqlite3.Error):
+        logger.exception("database snapshot before rollback failed")
+        return
+    logger.info("snapshot before rollback written to %s", destination)
+
+
+def apply_pending(
+    guard: Callable[[], str | None] | None = None,
+    stop: Callable[[], None] | None = None,
+    tag: str | None = None,
+) -> dict[str, JsonValue]:
+    """
+    Wait for the queue to drain, then download, verify and install a release, then restart.
+
+    Called on a background thread by ``AdminService`` after the user asked for the install.
+    While ``guard`` reports a reason (jobs running, manual login in progress) the status
+    reads ``waiting`` with that reason and the loop retries every ``_WAIT_POLL_SECONDS``,
+    so a click during a running queue installs once the queue is idle. ``tag`` picks a
+    release (rollback); ``None`` installs the newest one when it is newer. ``stop`` closes
+    the browser before the process is replaced. Never raises: every failure is published as
+    a ``failed`` status and leaves the current app running.
+    """
+    while guard is not None and (reason := guard()) is not None:
+        mark_waiting(tag or "update", reason)
+        time.sleep(_WAIT_POLL_SECONDS)
+
+    try:
+        target = _target(tag)
+    except UpdateError as exc:
+        _set_status("failed", str(exc), error=str(exc))
+        return status()
+    if target is None:
+        return status()
+    url, latest, expected = target
+
     path = _download_path(url, latest)
     try:
         mark_installing(latest)
@@ -485,6 +690,7 @@ def apply_pending(
             if actual != expected:
                 raise UpdateError(f"digest mismatch: {actual} != {expected}")
         verify_wheel(path, expected_version=latest)
+        _snapshot_before_downgrade(path, latest)
         _install(path)
     except Exception as exc:  # noqa: BLE001 - an update must never crash the app
         raw = f"{type(exc).__name__}: {exc}"

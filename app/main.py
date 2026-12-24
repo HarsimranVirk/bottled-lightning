@@ -264,17 +264,12 @@ def main() -> None:
     )
     parser.add_argument("--host", default=config.HOST)
     parser.add_argument("--port", type=int, default=config.PORT)
-    parser.add_argument(
-        "--no-update", action="store_true", help="skip the GitHub update check"
-    )
     args = parser.parse_args()
-    if args.no_update:
-        config.UPDATE_AUTO_START = False
 
     settings = replace(load_settings(), host=args.host, port=args.port)
     stack = Stack(settings)
     stack.start()
-    stack.admin.start_auto_update()
+    stack.admin.start_update_check()
     print(
         f"* bottled-lightning {__version__} | data: {settings.data_dir} "
         f"| workers: {settings.workers}",

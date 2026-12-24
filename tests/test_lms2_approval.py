@@ -97,7 +97,6 @@ def settings_for(root: Path) -> Settings:
         timeouts=TimeoutPolicy(),
         login_wait_s=1,
         headless=True,
-        update_policy="auto",
     )
 
 

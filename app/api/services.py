@@ -6,9 +6,9 @@ job, auth pause) lives here so it can be unit-tested without an HTTP client.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol
@@ -81,6 +81,7 @@ from .schemas import (
     PageRefView,
     QueueView,
     RejectedLinkView,
+    ReleaseView,
     SessionEventView,
     SessionView,
     SettingsView,
@@ -161,6 +162,19 @@ def decision_view(decision: Decision) -> DecisionView:
     )
 
 
+def update_source_block_reason(*, source_checkout: bool, allow_source: bool) -> str | None:
+    """The permanent reason not to self-install, or ``None`` when installing is allowed.
+
+    Only a source checkout blocks an install request outright (``SF_UPDATE_ALLOW_SOURCE=1``
+    lifts it). Every other guard reason clears on its own, so a click during them queues the
+    install instead of failing. Example: ``(source_checkout=True, allow_source=False)`` ->
+    ``"source checkout (SF_UPDATE_ALLOW_SOURCE=1 to allow)"``.
+    """
+    if source_checkout and not allow_source:
+        return "source checkout (SF_UPDATE_ALLOW_SOURCE=1 to allow)"
+    return None
+
+
 def update_block_reason(
     *,
     login_running: bool,
@@ -168,7 +182,10 @@ def update_block_reason(
     source_checkout: bool,
     allow_source: bool,
 ) -> str | None:
-    """Why an update must not install right now, or ``None`` when it is safe."""
+    """Why a queued install must wait right now, or ``None`` when it is safe to install.
+
+    Used as the install thread's wait guard: each reason it returns goes away by itself.
+    """
     if login_running:
         return "manual login in progress"
     active = (
@@ -178,9 +195,9 @@ def update_block_reason(
     )
     if active > 0:
         return "jobs are running"
-    if source_checkout and not allow_source:
-        return "source checkout (SF_UPDATE_ALLOW_SOURCE=1 to allow)"
-    return None
+    return update_source_block_reason(
+        source_checkout=source_checkout, allow_source=allow_source
+    )
 
 
 def settings_view(current: SubmissionTimeouts) -> SettingsView:
@@ -952,7 +969,9 @@ class AdminPort(Protocol):
 
     def update_status(self) -> UpdateStatusView: ...
 
-    def install_update(self, *, auto: bool = False) -> UpdateStatusView: ...
+    def list_releases(self) -> list[ReleaseView]: ...
+
+    def install_update(self, tag: str | None = None) -> UpdateStatusView: ...
 
     def jobs(
         self,
@@ -1016,8 +1035,6 @@ class AdminService:
         self._registry = registry
         self._install_lock = threading.Lock()
         self._login_running = threading.Event()
-        self._auto_attempted: str | None = None
-        self._auto_started = False
 
     def session(self) -> SessionView:
         snapshot = self._sessions.snapshot()
@@ -1235,69 +1252,103 @@ class AdminService:
         """The last update-check or install result."""
         return update_status_view(updater.status())
 
-    def install_update(self, *, auto: bool = False) -> UpdateStatusView:
-        """
-        Start installing the pending release, or explain why it cannot.
+    def list_releases(self) -> list[ReleaseView]:
+        """The newest five releases the home card offers, with the running one marked.
 
-        Manual calls raise ``409`` with the blocking reason; the background auto loop
-        instead leaves the status untouched and retries later. The install itself runs
-        in a daemon thread, so the request returns ``202`` and the status reads
-        ``installing`` before pip starts.
+        ``502`` when GitHub cannot be read; the picker shows that as an error instead of an
+        empty list, so a dead network is never mistaken for "no releases".
         """
-        result = updater.check_for_update(force=not auto)
-        latest = result.get("latest")
-        version = latest if isinstance(latest, str) else ""
-        if auto and version and version == self._auto_attempted:
-            return self.update_status()
-        if not bool(result.get("update_available")):
-            return self.update_status()
+        try:
+            releases = updater.list_releases()
+        except updater.UpdateError as exc:
+            raise ApiError(502, str(exc), "releases_unavailable") from exc
+        running = updater.current_version()
+        return [
+            ReleaseView(
+                tag=release.tag,
+                published_at=release.published_at,
+                installed=release.tag.removeprefix("v") == running,
+            )
+            for release in releases
+        ]
 
-        reason = self._update_block_reason()
+    def install_update(self, tag: str | None = None) -> UpdateStatusView:
+        """
+        Start installing a release (``tag``), or the newest one when ``tag`` is ``None``.
+
+        The install runs in a daemon thread, so the request returns ``202`` immediately: the
+        status reads ``installing`` when the queue is idle and ``waiting`` with the guard's
+        reason while jobs or a manual login are in flight, and the thread installs once the
+        queue drains. ``409`` only for a source checkout or a second concurrent install;
+        ``404`` for a tag GitHub does not have.
+        """
+        reason = update_source_block_reason(
+            source_checkout=config.IS_SOURCE_CHECKOUT,
+            allow_source=config.UPDATE_ALLOW_SOURCE,
+        )
         if reason is not None:
-            if auto:
-                return self.update_status()
             raise ApiError(409, reason, "update_blocked")
+        target = self._install_target(tag)
+        if target is None:
+            return self.update_status()
         if not self._install_lock.acquire(blocking=False):
-            if auto:
-                return self.update_status()
             raise ApiError(409, "install already running", "update_in_progress")
-        if auto and version:
-            self._auto_attempted = version
-        updater.mark_installing(version or "update")
-        threading.Thread(
-            target=self._run_install,
-            name="sf-update-install",
-            daemon=True,
-        ).start()
+        try:
+            wait_reason = self._update_block_reason()
+            if wait_reason is None:
+                updater.mark_installing(target)
+            else:
+                updater.mark_waiting(target, wait_reason)
+            threading.Thread(
+                target=self._run_install,
+                args=(tag,),
+                name="sf-update-install",
+                daemon=True,
+            ).start()
+        except BaseException:
+            self._install_lock.release()
+            raise
         return self.update_status()
 
-    def start_auto_update(self) -> None:
-        """Start the background auto-install loop when policy and config allow it."""
-        if self._auto_started:
-            return
-        self._auto_started = True
-        if not config.UPDATE_AUTO_START or self._settings.update_policy != "auto":
-            return
-        threading.Thread(
-            target=self._auto_update_loop, name="sf-auto-update", daemon=True
-        ).start()
+    def _install_target(self, tag: str | None) -> str | None:
+        """The release tag an install would land on, or ``None`` when there is nothing to do.
 
-    def _auto_update_loop(self) -> None:
-        """Check after boot, then every ten minutes, installing only when idle."""
-        time.sleep(20)
-        while True:
+        ``tag=None`` asks GitHub for the newest release and returns it only when it is newer
+        than this build; an explicit tag is returned as-is so older releases can be installed
+        (rollback). Raises ``404`` for an unknown tag and ``502`` when GitHub cannot be read.
+        """
+        if tag is not None:
             try:
-                self.install_update(auto=True)
-            except Exception:
-                logger.exception("automatic update check failed")
-            time.sleep(600)
+                release = updater.release_by_tag(tag)
+            except updater.UpdateError as exc:
+                raise ApiError(502, str(exc), "release_unavailable") from exc
+            if release is None:
+                raise ApiError(404, f"unknown release: {tag}", "release_not_found")
+            return release.tag
+        result = updater.check_for_update(force=True)
+        if not bool(result.get("update_available")):
+            return None
+        latest = result.get("latest")
+        return latest if isinstance(latest, str) else None
 
-    def _run_install(self) -> None:
-        """Install in the background; release the lock whatever the outcome."""
+    def start_update_check(self) -> None:
+        """Run the one-time startup update check off the FastAPI event loop."""
+        self._runtime.spawn(self._startup_update_check)
+
+    async def _startup_update_check(self) -> None:
+        """Check GitHub once without blocking startup; failures are logged."""
+        try:
+            await asyncio.to_thread(updater.check_for_update, force=True)
+        except Exception:
+            logger.exception("startup update check failed")
+
+    def _run_install(self, tag: str | None = None) -> None:
+        """Install ``tag`` (or the newest release) in the background; release the lock always."""
         try:
             updater.apply_pending(
                 guard=self._update_block_reason,
                 stop=self._stop_for_restart,
+                tag=tag,
             )
         finally:
             self._install_lock.release()

@@ -159,6 +159,23 @@ class V6MigrationTests(unittest.TestCase):
             database.close()
             self.assertEqual(int(str(version[0])), SCHEMA_VERSION)
 
+    def test_newer_database_is_left_untouched(self) -> None:
+        """A rolled-back app must not lower ``user_version`` over a migrated database."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.db"
+            database = Database(path)
+            database.migrate()
+            conn = database.connect()
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+            conn.commit()
+            database.close()
+
+            reopened = Database(path)
+            reopened.migrate()
+            version = reopened.connect().execute("PRAGMA user_version").fetchone()
+            reopened.close()
+            self.assertEqual(int(str(version[0])), SCHEMA_VERSION + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

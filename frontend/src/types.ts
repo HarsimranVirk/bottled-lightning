@@ -647,9 +647,29 @@ export interface paths {
         put?: never;
         /**
          * Install Update
-         * @description Install the pending update; ``409`` when it is not safe to restart now.
+         * @description Install a release (default: the newest); waits for running jobs to finish.
          */
         post: operations["install_update_api_updates_installations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/updates/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Releases
+         * @description The newest five installable releases, for the home-card picker.
+         */
+        get: operations["list_releases_api_updates_releases_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1202,6 +1222,29 @@ export interface components {
             reason: string;
         };
         /**
+         * ReleaseInstallBody
+         * @description Install request body: which release to install.
+         */
+        ReleaseInstallBody: {
+            /** Tag */
+            tag?: string | null;
+        };
+        /**
+         * ReleaseView
+         * @description One release the home-card picker can install, newest first.
+         */
+        ReleaseView: {
+            /**
+             * Installed
+             * @default false
+             */
+            installed: boolean;
+            /** Publishedat */
+            publishedAt?: string | null;
+            /** Tag */
+            tag: string;
+        };
+        /**
          * SessionEventView
          * @description One entry in the session's recent-event list (home page).
          */
@@ -1288,7 +1331,7 @@ export interface components {
         };
         /**
          * UpdateStatusView
-         * @description Update-check result (a typed projection of ``app.updater``'s payload).
+         * @description Update-check or install result (a typed projection of ``app.updater``'s payload).
          */
         UpdateStatusView: {
             /** Detail */
@@ -2587,7 +2630,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReleaseInstallBody"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             202: {
@@ -2596,6 +2643,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpdateStatusView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_releases_api_updates_releases_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseView"][];
                 };
             };
         };

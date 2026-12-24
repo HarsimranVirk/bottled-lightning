@@ -57,23 +57,28 @@ Runtime state lives outside the app, so updating never touches it:
 
 ## Updates
 
-The app updates itself from GitHub releases: shortly after startup it asks the
-Releases API for the newest version, downloads its wheel, verifies the version
-and sha256, installs it into its own virtualenv and restarts (keeping the same
-terminal window). Nothing is applied while an extraction job or a manual login
-is running; the next launch retries.
+The app *checks* GitHub releases once at startup and whenever the user clicks
+**Check for updates** on the home card; it never installs one by itself. The card can
+then report that an update is available. Installing is always a click.
 
-    SF_AUTO_UPDATE=auto|check|off   # default auto; check = report only
-    SF_UPDATE_REPO=owner/repo       # default harsimranvirk/bottled-lightning
-    SF_UPDATE_DELAY=8               # seconds after boot before checking
-    SF_UPDATE_INTERVAL=21600        # cache TTL for successful checks
-    SF_UPDATE_TIMEOUT=10            # GitHub API timeout
-    SF_GITHUB_TOKEN=...             # optional: raises the 60 req/h API limit
+The home card lists the newest five releases with the running one marked, so any
+of them can be installed — including an older one to roll back a bad release.
+Installing downloads the wheel, verifies its version and sha256, installs it into
+the app's own virtualenv and restarts (keeping the same terminal window). When
+extraction jobs or a manual login are running the card says so and the install
+waits for the queue to drain, then lands by itself. Rolling back over a migrated
+database is allowed: the updater snapshots `data/app.db` into `data/db-backups/`
+first and the rolled-back app leaves a newer `user_version` untouched.
 
-`GET /api/updates` reports the state, `POST /api/updates/checks` forces a check
-and `POST /api/update/apply` installs + restarts. A missing repo or release is
-reported as "up to date", so a not-yet-created GitHub repo is harmless. Source
-checkouts never self-install (`SF_UPDATE_ALLOW_SOURCE=1` overrides).
+    SF_UPDATE_ALLOW_SOURCE=1        # let a source checkout install releases
+    SF_UPDATE_CHECK_HOURS=6         # cache TTL for successful checks
+
+`GET /api/updates` reports the state, `POST /api/updates/checks` forces a check,
+`GET /api/updates/releases` lists the picker's releases and
+`POST /api/updates/installations` (body `{"tag": "v0.5.6"}`, or no body for the
+newest) queues an install. A missing repo or release is reported as "up to date",
+so a not-yet-created GitHub repo is harmless. Source checkouts never self-install
+(`SF_UPDATE_ALLOW_SOURCE=1` overrides).
 
 ## Development setup (Python 3.14+)
 
@@ -201,22 +206,24 @@ for the safety rules.
     PATCH  /api/workers                          change concurrency
     GET    /api/version                          running version
     GET    /api/updates                          version + latest release + check state
+    GET    /api/updates/releases                 newest five releases for the picker
     POST   /api/updates/checks                   force a GitHub check now
-    POST   /api/updates/installations            install newest wheel and restart; 202
+    POST   /api/updates/installations            install a release and restart; 202
 
 ## Releasing
 
-Bump `__version__` in `app/__init__.py`, commit, then push a matching tag:
+The tag *is* the version — nothing in the source tree carries it. Merge to `main`, then:
 
-    python -m unittest discover -s tests
-    (cd frontend && npm ci && npm run build)
-    python -m build --wheel                 # dist/bottled_lightning-<v>-py3-none-any.whl
     git tag v0.3.1 && git push origin v0.3.1
 
-The `release` workflow builds the frontend + wheel, refuses a tag/version
-mismatch, and publishes the wheel, `SHA256SUMS.txt` and
-`bottled-lightning-launchers.zip` on the GitHub release. That release is what
-the launcher installs and what `/api/update` upgrades to.
+The `release` workflow refuses a tag that is not `vX.Y.Z` or not on `main`, runs the gates
+(`unittest`, `mypy --strict`, `ruff`, frontend tests + build), stamps the tag into
+`app/__init__.py` inside the build, verifies the wheel carries it, and publishes the wheel,
+`SHA256SUMS.txt` and `bottled-lightning-launchers.zip` on the GitHub release. That release is what
+the launcher installs and what the in-app update installs from.
+
+Never delete or move a published tag — cut a new patch tag instead. `app/__init__.py` keeps the
+`0.0.0.dev0` placeholder: a source checkout is always a dev version.
 
 ## Session lifecycle
 
