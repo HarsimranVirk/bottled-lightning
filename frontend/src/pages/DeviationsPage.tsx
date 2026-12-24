@@ -159,9 +159,13 @@ export function DeviationsPage(): JSX.Element {
   useEffect(() => {
     if (rows.some((row) => isActiveRow(row, active))) return
     const previous = allRows.find((row) => isActiveRow(row, active))
-    // A retry the operator asked for hides the card while it runs; it returns on top.
-    if (previous?.activeJob?.kind === 'extract') return
     const next = rows[0]
+    // A retry hides the card while the extraction runs. Adopt the next card silently:
+    // the retried card returns at the back of the deck, never hoisted to the head.
+    if (previous?.activeJob?.kind === 'extract') {
+      setActive(next === undefined ? null : pinOf(next))
+      return
+    }
     if (active !== null && next !== undefined) {
       const focused = document.activeElement
       if (
@@ -254,7 +258,14 @@ export function DeviationsPage(): JSX.Element {
     retryExtraction.mutate(
       { key: itemKey },
       {
-        onSuccess: () => setAnnouncement(`Retrying extraction for ${itemKey}`),
+        onSuccess: () => {
+          // The retried card hides while the job runs and returns at the back of the FIFO
+          // deck. Release its active/pin slot now so it cannot pop back in front later.
+          setPins((current) => current.filter((pin) => pin.key !== itemKey))
+          const next = orderedRows.find((row) => row.key !== itemKey)
+          setActive(next === undefined ? null : pinOf(next))
+          setAnnouncement(`Retrying extraction for ${itemKey}`)
+        },
         onError: (error) => setActionError(error.message),
       },
     )
