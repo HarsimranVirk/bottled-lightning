@@ -269,7 +269,7 @@ def main() -> None:
     settings = replace(load_settings(), host=args.host, port=args.port)
     stack = Stack(settings)
     stack.start()
-    stack.admin.start_update_checks()
+    stack.admin.start_update_check()
     print(
         f"* bottled-lightning {__version__} | data: {settings.data_dir} "
         f"| workers: {settings.workers}",

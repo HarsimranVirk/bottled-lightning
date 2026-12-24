@@ -1191,6 +1191,19 @@ class UpdateInstallTests(ApiTestCase):
         self.assertEqual(result.detail, "jobs are running")
         self.assertEqual(result.latest, "v0.5.5")
 
+    def test_startup_check_is_spawned_once(self) -> None:
+        """Startup schedules one non-blocking update check with force enabled."""
+        stack = self.build_admin()
+        stack.admin.start_update_check()
+        self.assertEqual(len(stack.runtime.factories), 1)
+
+        with mock.patch.object(
+            updater, "check_for_update", return_value={}
+        ) as check:
+            asyncio.run(stack.runtime.factories[0]())
+
+        check.assert_called_once_with(force=True)
+
 
 if __name__ == "__main__":
     unittest.main()

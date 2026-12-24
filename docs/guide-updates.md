@@ -22,8 +22,8 @@ while `curl` and Python both reached GitHub.
 Now:
 
 - Only successful checks (`update-available`, `up-to-date`, `disabled`) are cached.
-- A failure shows immediately with a plain-language line, and the auto loop really retries
-  at its next tick (every 10 minutes).
+- A failure shows immediately with a plain-language line; **Check again** forces an
+  immediate retry.
 - The home page shows **Check again** in the failed state, which forces a check at once.
 - A stale `failed` row written by an older version is ignored.
 
@@ -58,7 +58,7 @@ curl -s -X POST http://127.0.0.1:8765/api/updates/installations
 | Cache of **successful** checks | `<data dir>/update_state.json` (6 h TTL, `SF_UPDATE_CHECK_HOURS`) |
 | Live status (what `GET /api/updates` returns) | `app/updater.py::_state`, in memory |
 | Installed wheels | `<data dir>/updates/` (transient) |
-| Auto-check cadence | 20 s after boot, then every 10 minutes (`AdminService._auto_update_loop`) |
+| Auto-check cadence | Once when the app starts; manual checks on demand (`POST /api/updates/checks`) |
 | Database | untouched — no table, no migration |
 
 ## Five likely failure modes

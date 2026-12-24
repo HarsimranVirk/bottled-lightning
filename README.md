@@ -57,10 +57,9 @@ Runtime state lives outside the app, so updating never touches it:
 
 ## Updates
 
-The app *checks* GitHub releases; it never installs one by itself. Shortly after
-startup (and every ten minutes after, via a six-hour cache) it asks the Releases
-API for the newest release so the home card can report that an update is
-available. Installing is always a click.
+The app *checks* GitHub releases once at startup and whenever the user clicks
+**Check for updates** on the home card; it never installs one by itself. The card can
+then report that an update is available. Installing is always a click.
 
 The home card lists the newest five releases with the running one marked, so any
 of them can be installed — including an older one to roll back a bad release.

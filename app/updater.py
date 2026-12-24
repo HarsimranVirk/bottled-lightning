@@ -249,9 +249,8 @@ def _set_status(status: str, detail: str = "", **fields: JsonValue) -> None:
 def _publish(result: dict[str, JsonValue]) -> None:
     """Copy the operator-visible fields of a result into the in-memory status.
 
-    Runs under ``_state_lock`` on the calling thread (FastAPI threadpool for a manual
-    check, the ``sf-update-check`` thread for the background check). Only scalars move, so
-    a loose payload can never smuggle a container into ``_state``.
+    Runs under ``_state_lock`` on the calling thread (startup or a manual check). Only
+    scalars move, so a loose payload can never smuggle a container into ``_state``.
     """
     with _state_lock:
         for k, v in result.items():

@@ -6,9 +6,9 @@ job, auth pause) lives here so it can be unit-tested without an HTTP client.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Protocol
@@ -1035,7 +1035,6 @@ class AdminService:
         self._registry = registry
         self._install_lock = threading.Lock()
         self._login_running = threading.Event()
-        self._checks_started = False
 
     def session(self) -> SessionView:
         snapshot = self._sessions.snapshot()
@@ -1332,24 +1331,16 @@ class AdminService:
         latest = result.get("latest")
         return latest if isinstance(latest, str) else None
 
-    def start_update_checks(self) -> None:
-        """Start the background update *check* (reports only, never installs) once."""
-        if self._checks_started:
-            return
-        self._checks_started = True
-        threading.Thread(
-            target=self._update_check_loop, name="sf-update-check", daemon=True
-        ).start()
+    def start_update_check(self) -> None:
+        """Run the one-time startup update check off the FastAPI event loop."""
+        self._runtime.spawn(self._startup_update_check)
 
-    def _update_check_loop(self) -> None:
-        """Publish the newest release shortly after boot, then every ten minutes."""
-        time.sleep(20)
-        while True:
-            try:
-                updater.check_for_update()
-            except Exception:
-                logger.exception("update check failed")
-            time.sleep(600)
+    async def _startup_update_check(self) -> None:
+        """Check GitHub once without blocking startup; failures are logged."""
+        try:
+            await asyncio.to_thread(updater.check_for_update, force=True)
+        except Exception:
+            logger.exception("startup update check failed")
 
     def _run_install(self, tag: str | None = None) -> None:
         """Install ``tag`` (or the newest release) in the background; release the lock always."""
