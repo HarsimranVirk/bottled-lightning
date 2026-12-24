@@ -40,8 +40,8 @@ interface Props {
  *
  * Installing is always clickable: when jobs are running the server answers `waiting` and
  * installs once the queue drains, so the card tells the user that instead of disabling the
- * button. The picker offers the newest five releases, the running one marked, so a bad
- * release can be rolled back by choosing an older one.
+ * button. A separate "Install a specific release" section offers the newest five releases,
+ * the running one marked, so a bad release can be rolled back by choosing an older one.
  */
 export function UpdateCard({
   version,
@@ -110,35 +110,39 @@ export function UpdateCard({
           </FlexLayout>
         )}
         {installingNow || waitingNow || tags.length === 0 ? null : (
-          <FlexLayout gap={1} align="center" wrap>
-            <FormField labelPlacement="left">
-              <FormFieldLabel>Release</FormFieldLabel>
-              <Dropdown
-                value={selected ?? ''}
-                selected={selected === null ? [] : [selected]}
-                onSelectionChange={(_event, next) => setChoice(next[0] ?? null)}
+          <FlexLayout direction="column" gap={1}>
+            <Text color="secondary">Install a specific release</Text>
+            <FlexLayout gap={1} align="center" wrap>
+              <FormField labelPlacement="left" className="update-release">
+                <FormFieldLabel>Release</FormFieldLabel>
+                <Dropdown
+                  bordered
+                  value={selected ?? ''}
+                  selected={selected === null ? [] : [selected]}
+                  onSelectionChange={(_event, next) => setChoice(next[0] ?? null)}
+                >
+                  {tags.map((release) => (
+                    <Option key={release.tag} value={release.tag}>
+                      {release.installed ? `${release.tag} (installed)` : release.tag}
+                    </Option>
+                  ))}
+                </Dropdown>
+              </FormField>
+              <Button
+                appearance="bordered"
+                disabled={selected === null}
+                onClick={() => {
+                  if (selected !== null) onInstallRelease(selected)
+                }}
               >
-                {tags.map((release) => (
-                  <Option key={release.tag} value={release.tag}>
-                    {release.installed ? `${release.tag} (installed)` : release.tag}
-                  </Option>
-                ))}
-              </Dropdown>
-            </FormField>
-            <Button
-              appearance="bordered"
-              disabled={selected === null}
-              onClick={() => {
-                if (selected !== null) onInstallRelease(selected)
-              }}
-            >
-              Install release
-            </Button>
-            {busy ? (
-              <Text color="secondary">
-                Jobs are running — the release will be installed after all jobs complete.
-              </Text>
-            ) : null}
+                Install release
+              </Button>
+              {busy ? (
+                <Text color="secondary">
+                  Jobs are running — the release will be installed after all jobs complete.
+                </Text>
+              ) : null}
+            </FlexLayout>
           </FlexLayout>
         )}
         {error ? <Text color="secondary">{error}</Text> : null}

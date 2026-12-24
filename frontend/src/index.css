@@ -310,6 +310,11 @@
   width: 140px;
 }
 
+.update-release {
+  width: 200px;
+  --saltFormField-label-width: 64px;
+}
+
 .job-filter-row th {
   padding-top: 2px;
   padding-bottom: 4px;

@@ -606,8 +606,10 @@ class WorkItemService:
         other state, a complete extraction, or an active job is a 409.
 
         The item keeps its status while the job is queued, so the card shows "retrying"
-        instead of flickering back to an unreviewed state. The extraction marker is
-        cleared, otherwise the pipeline's one-shot check would skip the work.
+        instead of flickering back to an unreviewed state. The ``last_seen`` refresh moves
+        the card to the back of the oldest-first deck, where it stays when the job
+        returns. The extraction marker is cleared, otherwise the pipeline's one-shot check
+        would skip the work.
         """
         workflow = self._workflow(workflow_name)
         if workflow.extraction is None:
