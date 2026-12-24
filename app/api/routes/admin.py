@@ -14,6 +14,8 @@ from app.api.schemas import (
     JobsPageView,
     NetworkView,
     QueueView,
+    ReleaseInstallBody,
+    ReleaseView,
     SessionView,
     SettingsBody,
     SettingsView,
@@ -160,9 +162,14 @@ def make_router(admin: AdminPort) -> APIRouter:
         """Run an update check now and return its result."""
         return update_status_view(updater.check_for_update(force=True))
 
+    @router.get("/updates/releases", response_model=list[ReleaseView])
+    def list_releases() -> list[ReleaseView]:
+        """The newest five installable releases, for the home-card picker."""
+        return admin.list_releases()
+
     @router.post("/updates/installations", status_code=202, response_model=UpdateStatusView)
-    def install_update() -> UpdateStatusView:
-        """Install the pending update; ``409`` when it is not safe to restart now."""
-        return admin.install_update()
+    def install_update(body: ReleaseInstallBody | None = None) -> UpdateStatusView:
+        """Install a release (default: the newest); waits for running jobs to finish."""
+        return admin.install_update(body.tag if body is not None else None)
 
     return router

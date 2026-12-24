@@ -39,6 +39,7 @@ export type PurgeScope = components['schemas']['PurgeIn']['scope']
 export type PurgeResult = components['schemas']['PurgeView']
 export type NetworkView = components['schemas']['NetworkView']
 export type UpdateStatus = components['schemas']['UpdateStatusView']
+export type Release = components['schemas']['ReleaseView']
 
 /** A failed request, normalised from the API's `{detail: {code, message}}` body. */
 export class ApiError extends Error {
@@ -309,10 +310,14 @@ export const api = {
   saveSettings: (profile: NetworkProfile): Promise<SettingsView> =>
     request('/api/settings', { method: 'PATCH', body: JSON.stringify({ profile }) }),
   updates: (): Promise<UpdateStatus> => request('/api/updates'),
+  releases: (): Promise<Release[]> => request('/api/updates/releases'),
   checkUpdate: (): Promise<UpdateStatus> =>
     request('/api/updates/checks', { method: 'POST' }),
-  installUpdate: (): Promise<UpdateStatus> =>
-    request('/api/updates/installations', { method: 'POST' }),
+  installUpdate: (tag?: string): Promise<UpdateStatus> =>
+    request('/api/updates/installations', {
+      method: 'POST',
+      body: JSON.stringify({ tag: tag ?? null }),
+    }),
   login: (): Promise<SessionView> => request('/api/sessions', { method: 'POST' }),
   logout: (): Promise<void> => requestVoid('/api/sessions', { method: 'DELETE' }),
   requestSync: (workflow: string): Promise<{ status: string; workflow: string }> =>

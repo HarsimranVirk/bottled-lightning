@@ -13,6 +13,7 @@ import {
   useInstallUpdate,
   useLogin,
   useNetwork,
+  useReleases,
   useSession,
   useSync,
   useUpdates,
@@ -31,6 +32,7 @@ export function HomePage(): JSX.Element {
   const version = useVersion()
   const network = useNetwork()
   const updates = useUpdates()
+  const releases = useReleases()
   const install = useInstallUpdate()
   const check = useCheckUpdate()
 
@@ -67,11 +69,13 @@ export function HomePage(): JSX.Element {
       <UpdateCard
         version={version.data?.version ?? '—'}
         update={updates.data}
+        releases={releases.data}
         installing={install.isPending}
         busy={busy}
         checking={check.isPending}
         error={install.error instanceof Error ? install.error.message : null}
-        onInstall={() => install.mutate()}
+        onInstall={() => install.mutate(undefined)}
+        onInstallRelease={(tag) => install.mutate(tag)}
         onCheck={() => check.mutate()}
       />
     </FlexLayout>

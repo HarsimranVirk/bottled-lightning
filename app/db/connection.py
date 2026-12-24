@@ -100,6 +100,10 @@ class Database:
         the one-time ``skipped`` -> ``needs_review`` status migration. The backfills and
         the ``user_version`` bump commit together, so a crash retries the copy instead of
         skipping it.
+
+        A database *newer* than this code (the app was rolled back over a migrated
+        database) is left exactly as it is: ``user_version`` is not lowered and no backfill
+        runs, so a later upgrade migrates from the real version instead of replaying.
         """
         conn = self.connect()
         if self._is_legacy(conn):
@@ -111,6 +115,8 @@ class Database:
             )
         version_row = conn.execute("PRAGMA user_version").fetchone()
         version = int(str(version_row[0])) if version_row is not None else 0
+        if version > SCHEMA_VERSION:
+            return
         conn.executescript(SCHEMA)
         try:
             if version < 5:

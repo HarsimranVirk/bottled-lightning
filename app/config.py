@@ -1,4 +1,4 @@
-"""Settings (org URLs, data dir, update policy, network profile; env-overridable)."""
+"""Settings (org URLs, data dir, network profile; env-overridable)."""
 
 import json
 import logging
@@ -21,8 +21,6 @@ LOGIN_WAIT_SECONDS = 600
 HOST = os.environ.get("SF_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SF_PORT", "8765"))
 IS_SOURCE_CHECKOUT = (BASE_DIR / "frontend" / "src").exists()
-UPDATE_POLICY = os.environ.get("SF_UPDATE_POLICY", "auto")
-UPDATE_AUTO_START = True
 UPDATE_ALLOW_SOURCE = os.environ.get("SF_UPDATE_ALLOW_SOURCE", "0") == "1"
 UPDATE_STATE_FILE = DATA_DIR / "update_state.json"
 UPDATE_INSTALL_DIR = DATA_DIR / "updates"
@@ -168,10 +166,6 @@ class Settings:
     headless: bool
     """Run the browser without a window; ``False`` only for manual debugging."""
 
-    update_policy: str
-    """Self-update behaviour: ``auto`` installs at boot when a newer release exists,
-    ``check`` only reports, ``off`` disables the GitHub lookup."""
-
     host: str = "0.0.0.0"
     """Interface the HTTP server binds to; ``0.0.0.0`` exposes the LAN."""
 
@@ -272,7 +266,6 @@ def load_settings() -> Settings:
         timeouts=TimeoutPolicy(read_profile(DATA_DIR / SETTINGS_FILENAME) or _env_profile()),
         login_wait_s=LOGIN_WAIT_SECONDS,
         headless=os.environ.get("SF_HEADLESS", "1") != "0",
-        update_policy=UPDATE_POLICY,
         host=HOST,
         port=PORT,
         dev_tools=os.environ.get("SF_DEV_TOOLS", "1") != "0",

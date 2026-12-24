@@ -61,7 +61,8 @@ pipeline, api, workflows, devtools, main, updater), `frontend/`, `tests/`,
 
 - NEVER commit `data/` (contains the live session token). Same for `auth.json`
   and `sf_profile*/`.
-- Releases: bump `__version__` in `app/__init__.py`, tag `vX.Y.Z`, CI builds.
+- Releases: tag `vX.Y.Z` on `main` and push it; the tag is the version, CI stamps it into the
+  wheel. `app/__init__.py` keeps the `0.0.0.dev0` placeholder — never edit it to release.
 - Playwright async API only, on the browser runtime thread/loop. No
   `sync_playwright`, no second event loop.
 - API: plural nouns, HTTP methods for actions, sub-resources not verbs

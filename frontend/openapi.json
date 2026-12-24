@@ -1166,6 +1166,55 @@
         "title": "RejectedLinkView",
         "type": "object"
       },
+      "ReleaseInstallBody": {
+        "description": "Install request body: which release to install.",
+        "properties": {
+          "tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tag"
+          }
+        },
+        "title": "ReleaseInstallBody",
+        "type": "object"
+      },
+      "ReleaseView": {
+        "description": "One release the home-card picker can install, newest first.",
+        "properties": {
+          "installed": {
+            "default": false,
+            "title": "Installed",
+            "type": "boolean"
+          },
+          "publishedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publishedat"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
+        ],
+        "title": "ReleaseView",
+        "type": "object"
+      },
       "SessionEventView": {
         "description": "One entry in the session's recent-event list (home page).",
         "properties": {
@@ -1384,7 +1433,7 @@
         "type": "object"
       },
       "UpdateStatusView": {
-        "description": "Update-check result (a typed projection of ``app.updater``'s payload).",
+        "description": "Update-check or install result (a typed projection of ``app.updater``'s payload).",
         "properties": {
           "detail": {
             "anyOf": [
@@ -1601,7 +1650,7 @@
   },
   "info": {
     "title": "bottled-lightning",
-    "version": "0.5.5"
+    "version": "0.0.0.dev0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -4134,8 +4183,25 @@
     },
     "/api/updates/installations": {
       "post": {
-        "description": "Install the pending update; ``409`` when it is not safe to restart now.",
+        "description": "Install a release (default: the newest); waits for running jobs to finish.",
         "operationId": "install_update_api_updates_installations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReleaseInstallBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "content": {
@@ -4146,9 +4212,45 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Install Update",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/updates/releases": {
+      "get": {
+        "description": "The newest five installable releases, for the home-card picker.",
+        "operationId": "list_releases_api_updates_releases_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReleaseView"
+                  },
+                  "title": "Response List Releases Api Updates Releases Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Releases",
         "tags": [
           "admin"
         ]

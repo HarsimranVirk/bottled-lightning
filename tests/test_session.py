@@ -95,7 +95,6 @@ class SessionProviderTests(DbTestCase):
             timeouts=TimeoutPolicy(),
             login_wait_s=600,
             headless=True,
-            update_policy="auto",
         )
 
     def test_expiry_flag_round_trip(self) -> None:
@@ -131,7 +130,6 @@ class RuntimeGuardTests(DbTestCase):
             timeouts=TimeoutPolicy(),
             login_wait_s=1,
             headless=True,
-            update_policy="auto",
         )
         runtime = BrowserRuntime(settings, SessionProvider(SessionRepository(self.db), settings))
         self.assertFalse(runtime.started)

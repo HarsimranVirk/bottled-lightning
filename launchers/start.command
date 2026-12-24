@@ -6,8 +6,8 @@
 # installs the newest release wheel (or a wheel placed next to this file) and
 # starts the webapp in this Terminal window.
 #
-# Updates are handled by the app itself (it re-installs the newest GitHub
-# release wheel and restarts); this script only bootstraps.
+# Updates are handled by the app itself (the home card installs whichever
+# GitHub release the operator picks, then restarts); this script only bootstraps.
 #
 # Env overrides: BL_HOME, BL_WHEEL, BL_REINSTALL=1, SF_UPDATE_REPO,
 #                SF_DATA_DIR, SF_HOST, SF_PORT.

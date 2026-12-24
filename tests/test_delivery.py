@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from collections.abc import Mapping
 
-from app.api.services import update_block_reason
+from app.api.services import update_block_reason, update_source_block_reason
 
 
 class UpdateGuardTests(unittest.TestCase):
@@ -46,6 +46,17 @@ class UpdateGuardTests(unittest.TestCase):
         """A dev checkout is protected unless the override is explicit."""
         self.assertIn("source checkout", str(self.reason(source_checkout=True)))
         self.assertIsNone(self.reason(source_checkout=True, allow_source=True))
+
+
+class UpdateSourceBlockTests(unittest.TestCase):
+    """The permanent block: a source checkout can never self-install by accident."""
+
+    def test_source_checkout_is_permanent(self) -> None:
+        """Only a source checkout is refused outright; the override lifts it."""
+        reason = update_source_block_reason(source_checkout=True, allow_source=False)
+        self.assertIn("source checkout", str(reason))
+        self.assertIsNone(update_source_block_reason(source_checkout=True, allow_source=True))
+        self.assertIsNone(update_source_block_reason(source_checkout=False, allow_source=False))
 
 
 if __name__ == "__main__":
